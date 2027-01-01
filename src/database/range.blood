@@ -1,0 +1,134 @@
+/// Ordered iteration, from either end.
+namespace bloodykv
+
+/// A key and its value, valid until the range they came from moves on.
+@derive(Copy)
+pub struct Entry { pub key: [u8], pub value: [u8] }
+
+/// What a range reads from. One type for both kinds of transaction keeps `Range` free of type
+/// parameters, for the price of a branch the processor learns at once.
+@derive(Copy)
+priv enum Origin { Snapshot { pages: view Pages }, Changes { work: view Work } }
+
+impl PageSource for Origin {
+    @inline
+    fn node(s: Self, r: u64) -> [u8] fails { Error } {
+        match s { .Snapshot { pages } => pages.node(r)?, .Changes { work } => work.node(r)? }
+    }
+    fn long(s: Self, head: u64, len: u64) -> [u8] fails { Error } {
+        match s { .Snapshot { pages } => pages.long(head, len)?, .Changes { work } => work.long(head, len)? }
+    }
+}
+
+/// The entries of a range that have not been returned yet. `next` takes from the front and
+/// `next_back` from the back, until they meet.
+///
+/// ```blood
+/// let orders = tx.prefix(table, b"order/")?
+/// while orders.next()? is .Some(e) { total += e.value.len() }
+/// ```
+pub struct Range {
+    priv src: Origin
+    priv front: Walk
+    priv back: Walk
+    /// The first cell past the range going forward, and going back.
+    priv end: Option<(u64, u64)>
+    priv start: Option<(u64, u64)>
+    priv key: std.bytes.Bytes
+    priv done: bool
+}
+
+priv fn bound_key(b: Bound) -> Option<[u8]> from { b } {
+    match b {
+        .Included { key } | .Excluded { key } => .Some(key)
+        .Unbounded => .None
+    }
+}
+
+priv fn range_is_empty(from: Bound, to: Bound) -> bool {
+    let .Some(a) = bound_key(from) else { return false }
+    let .Some(b) = bound_key(to) else { return false }
+    match std.bytes.cmp(a, b) {
+        .Less => false
+        .Equal => !(from is .Included { .. } && to is .Included { .. })
+        .Greater => true
+    }
+}
+
+priv fn range_new(src: Origin, t: Tree, from: Bound, to: Bound) -> Range from { src } fails { Error } {
+    let front = Walk { at: [] }
+    let back = Walk { at: [] }
+    let done = t.root == NO_REF || range_is_empty(from, to)
+    let start: Option<(u64, u64)> = .None
+    let end: Option<(u64, u64)> = .None
+    if !done {
+        match from {
+            .Unbounded => walk_edge(mut front, src, t, false)?
+            .Included { key } => walk_seek(mut front, src, t, key, false)?
+            .Excluded { key } => walk_seek(mut front, src, t, key, true)?
+        }
+        match to {
+            .Unbounded => walk_edge(mut back, src, t, true)?
+            .Included { key } => walk_seek(mut back, src, t, key, true)?
+            .Excluded { key } => walk_seek(mut back, src, t, key, false)?
+        }
+        // The cells just outside, which is where each direction has to stop.
+        if bound_key(to).is_some() {
+            let probe = Walk { at: back.at.clone() }
+            end = walk_next(mut probe, src)?
+        }
+        if bound_key(from).is_some() {
+            let probe = Walk { at: front.at.clone() }
+            start = walk_prev(mut probe, src)?
+        }
+    }
+    Range { src, front, back, end, start, key: std.bytes.Bytes.new(), done }
+}
+
+priv fn range_prefix(src: Origin, t: Tree, prefix: [u8]) -> Range from { src } fails { Error } {
+    // The first key past the prefix is the prefix with its last byte that can be raised, raised.
+    let after = prefix.to_vec()
+    while after.len() > 0 && after[after.len() - 1] == 255 { after.truncate(after.len() - 1) }
+    if after.is_empty() { return range_new(src, t, .Included { key: prefix }, .Unbounded)? }
+    let last = after.len() - 1
+    after[last] = after[last] + 1
+    range_new(src, t, .Included { key: prefix }, .Excluded { key: after })?
+}
+
+/// The next entry from the front, or `.None` when the range is used up.
+pub fn Range.next(mut r: Range) -> Option<Entry> from { r } fails { Error } {
+    if r.done { return .None }
+    let cell = walk_next(mut r.front, r.src)?
+    if cell.is_none() || cell == r.end {
+        r.done = true
+        return .None
+    }
+    r.start = cell
+    range_entry(mut r, cell ?? (NO_REF, 0))?
+}
+
+/// The next entry from the back, or `.None` when the range is used up.
+pub fn Range.next_back(mut r: Range) -> Option<Entry> from { r } fails { Error } {
+    if r.done { return .None }
+    let cell = walk_prev(mut r.back, r.src)?
+    if cell.is_none() || cell == r.start {
+        r.done = true
+        return .None
+    }
+    r.end = cell
+    range_entry(mut r, cell ?? (NO_REF, 0))?
+}
+
+/// The entry in `cell`. A key whose node shares a prefix is put together in the range's buffer;
+/// any other is a slice of its page.
+@inline
+priv fn range_entry(mut r: Range, cell: (u64, u64)) -> Option<Entry> from { r } fails { Error } {
+    if node_prefix_len(r.src.node(cell.0)?) > 0 {
+        let key = std.mem.take(mut r.key)
+        node_key_into(r.src.node(cell.0)?, cell.1, mut key)
+        r.key = key
+    }
+    let p = r.src.node(cell.0)?
+    let key = if node_prefix_len(p) > 0 { r.key.view_of() } else { node_suffix(p, cell.1) }
+    .Some(Entry { key, value: leaf_value(r.src, p, cell.1)? })
+}

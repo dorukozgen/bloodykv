@@ -1,0 +1,92 @@
+/// Read transactions.
+namespace bloodykv
+
+/// A table as one transaction knows it. Using it with any other transaction fails `StaleTable`.
+@derive(Copy, Eq, Show)
+pub struct Table { priv tx: u64, priv index: u64 }
+
+/// A read transaction: an unchanging view of the database as of its newest commit when the
+/// transaction began. Keys and values it returns are slices of the file's own pages, valid until
+/// the transaction is closed; the compiler sees to it that they are not used longer.
+///
+/// An open read transaction keeps the pages of its snapshot from being reused, so a file under
+/// write load grows while one stays open for long.
+pub linear struct ReadTx {
+    priv inner: Shared<Inner>
+    priv pages: Pages
+    priv live: Snapshot
+    priv id: u64
+    priv tables: Vec<Tree>
+}
+
+impl PageSource for ReadTx {
+    @inline
+    fn node(s: Self, r: u64) -> [u8] fails { Error } { s.pages.node(r)? }
+    @inline
+    fn long(s: Self, head: u64, len: u64) -> [u8] fails { Error } { s.pages.long(head, len)? }
+}
+
+/// Ends the transaction.
+pub fn ReadTx.close(move tx: ReadTx) needs { std.sys.Fs } {
+    let ReadTx { inner, pages, live, .. } = move tx
+    let back: Option<Pages> = .Some(move pages)
+    inner.with { i =>
+        i.state.with { mut s =>
+            reading_end(mut s, live.txn)
+            if back.take() is .Some(p) { state_idle(mut s, move p) }
+        }
+    }
+    if move back is .Some(p) { pages_close(move p) }
+    inner_release(move inner)
+}
+
+/// The number of the commit this transaction reads. Every commit has a higher one than the last.
+pub fn ReadTx.version(tx: ReadTx) -> u64 { tx.live.txn }
+
+/// The table called `name`, or `TableNotFound`.
+pub fn ReadTx.open_table(mut tx: ReadTx, name: str) -> Table fails { Error } {
+    let .Some(tree) = catalog_find(tx, tx.live.catalog, name)? else { fail Error.TableNotFound }
+    tx.tables.push(tree)
+    Table { tx: tx.id, index: tx.tables.len() - 1 }
+}
+
+/// Whether there is a table called `name`.
+pub fn ReadTx.has_table(tx: ReadTx, name: str) -> bool fails { Error } {
+    catalog_find(tx, tx.live.catalog, name)?.is_some()
+}
+
+/// The names of all tables, in byte order.
+pub fn ReadTx.table_names(tx: ReadTx) -> Vec<str> fails { Error } { catalog_names(tx, tx.live.catalog)? }
+
+@inline
+priv fn read_tree(tx: ReadTx, table: Table) -> Tree fails { Error } {
+    if table.tx != tx.id { fail Error.StaleTable }
+    tx.tables[table.index]
+}
+
+/// The value of `key`, or `.None`.
+pub fn ReadTx.get(tx: ReadTx, table: Table, key: [u8]) -> Option<[u8]> from { tx } fails { Error } {
+    tree_get(tx, read_tree(tx, table)?, key)?
+}
+
+pub fn ReadTx.contains(tx: ReadTx, table: Table, key: [u8]) -> bool fails { Error } {
+    tree_contains(tx, read_tree(tx, table)?, key)?
+}
+
+/// How many entries the table has. This is a stored count, not a scan.
+pub fn ReadTx.len(tx: ReadTx, table: Table) -> u64 fails { Error } { read_tree(tx, table)?.len }
+
+/// The entries between two bounds, in key order.
+pub fn ReadTx.range(tx: view ReadTx, table: Table, from: Bound, to: Bound) -> Range from { tx } fails { Error } {
+    range_new(Origin.Snapshot { pages: tx.pages }, read_tree(tx, table)?, from, to)?
+}
+
+/// All entries, in key order.
+pub fn ReadTx.iter(tx: view ReadTx, table: Table) -> Range from { tx } fails { Error } {
+    range_new(Origin.Snapshot { pages: tx.pages }, read_tree(tx, table)?, .Unbounded, .Unbounded)?
+}
+
+/// The entries whose key starts with `prefix`, in key order.
+pub fn ReadTx.prefix(tx: view ReadTx, table: Table, prefix: [u8]) -> Range from { tx } fails { Error } {
+    range_prefix(Origin.Snapshot { pages: tx.pages }, read_tree(tx, table)?, prefix)?
+}

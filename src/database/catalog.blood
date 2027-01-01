@@ -1,0 +1,44 @@
+/// The catalog: the tree that maps each table's name to where its own tree starts.
+namespace bloodykv
+
+/// A record is the root reference, the entry count, the long value count and eight bytes of zero.
+priv const RECORD_LEN: u64 = 32
+
+priv fn record_encode(t: Tree) -> [u8; 32] {
+    let b: [u8; 32] = [0; 32]
+    std.bytes.store_u64_le_slice(mut b, 0, t.root)
+    std.bytes.store_u64_le_slice(mut b, 8, t.len)
+    std.bytes.store_u64_le_slice(mut b, 16, t.longs)
+    b
+}
+
+priv fn record_decode(b: [u8]) -> Option<Tree> {
+    if b.len() != RECORD_LEN || std.bytes.load_u64_le(b, 24) != 0 { return .None }
+    let t = Tree {
+        root: std.bytes.load_u64_le(b, 0),
+        len: std.bytes.load_u64_le(b, 8),
+        longs: std.bytes.load_u64_le(b, 16),
+    }
+    if ref_is_frame(t.root) || (t.root == NO_REF) != (t.len == 0) || t.longs > t.len { return .None }
+    .Some(t)
+}
+
+priv fn catalog_find<S: PageSource + ?Discard>(src: S, catalog: Tree, name: str) -> Option<Tree> fails { Error } {
+    if tree_get(src, catalog, name)? is .Some(record) {
+        let .Some(t) = record_decode(record) else { fail corrupt(ref_number(catalog.root), .Layout) }
+        return .Some(t)
+    }
+    .None
+}
+
+priv fn catalog_names<S: PageSource + ?Discard>(src: S, catalog: Tree) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    let walk = Walk { at: [] }
+    let name = std.bytes.Bytes.new()
+    walk_edge(mut walk, src, catalog, false)?
+    while walk_next(mut walk, src)? is .Some((r, i)) {
+        node_key_into(src.node(r)?, i, mut name)
+        out.push(std.text.from_utf8_lossy(name))
+    }
+    out
+}

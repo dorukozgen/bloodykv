@@ -1,0 +1,131 @@
+/// Opening a file: creating it, telling an unfinished creation from a damaged database, and
+/// recovering the newest commit.
+namespace bloodykv
+
+priv fn open_file(path: str, how: std.sys.OpenHow, options: Options) -> Database needs { std.sys.Fs } fails { Error } {
+    if !is_page_size(options.page_size) { fail Error.InvalidPageSize { found: options.page_size } }
+    let file = file_open(path, how)?
+    let opened = try {
+        file_lock(file)?
+        if open_needs_create(file, options)? {
+            file_write(file, 0, blank_image(options.page_size))?
+            file_resize(file, META_SLOTS * options.page_size)?
+            file_flush(file, file_traits(file))?
+            file_sync_parent(path)?
+        }
+        recover(file, options)?
+    }
+    match move opened {
+        .Ok(opened) => {
+            let Opened { state, page_size } = move opened
+            let traits = file_traits(file)
+            let inner = Inner {
+                file, traits, page_size, options,
+                gate: std.sync.Semaphore.new(1),
+                state: std.sync.Mutex.new(move state),
+            }
+            Database { inner: Shared.new(move inner) }
+        }
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move file)
+            fail e
+        }
+    }
+}
+
+priv struct Opened { state: State, page_size: u64 }
+
+/// The two meta slots of a database with nothing in it. They are the same for every database
+/// with this page size, which is how an unfinished creation can be recognized.
+priv fn blank_image(page_size: u64) -> Vec<u8> {
+    let image: Vec<u8> = []
+    for slot in 0..META_SLOTS {
+        let tail = std.bytes.Bytes.new()
+        log_push(mut tail, OP_BASE, slot, FIRST_PAGE)
+        image.push_bytes(meta_encode(Meta {
+            page_size, txn: slot, page_count: FIRST_PAGE, catalog: NO_REF, tables: 0,
+            log_head: NO_REF, log_pages: 0, base_pages: 0, tail,
+        }, slot))
+    }
+    image
+}
+
+/// Whether the file has to be given its first meta slots: it is empty, or a crash interrupted
+/// that very step. Such a file is a number of whole sectors, no more than the two slots take, and
+/// each of them is either the one that was being written or still blank. Nothing was ever
+/// committed to it. Fails `NotADatabase` for such a file if the caller did not ask to create one.
+priv fn open_needs_create(file: std.os.Fd, options: Options) -> bool needs { std.sys.Fs } fails { Error } {
+    let len = file_size(file)?
+    if len > META_SLOTS * MAX_PAGE_SIZE || len % SECTOR != 0 { return false }
+    if len > 0 {
+        let map = file_map(file)?
+        let unfinished = is_unfinished(map.view_of())
+        unmap(move map)
+        if !unfinished { return false }
+    }
+    if !options.create { fail Error.NotADatabase }
+    true
+}
+
+priv const SECTOR: u64 = 512
+
+priv fn is_unfinished(file: [u8]) -> bool {
+    // The same bytes, all of them there, are a new database that nobody has written to yet.
+    if (try meta_recover(file)) is .Ok(r) && file.len() >= META_SLOTS * r.meta.page_size { return false }
+    for size in [4096u64, 8192, 16384, 32768, 65536] {
+        if file.len() <= META_SLOTS * size && is_part_of(file, blank_image(size)) { return true }
+    }
+    false
+}
+
+priv fn is_part_of(file: [u8], blank: [u8]) -> bool {
+    for s in 0..file.len() / SECTOR {
+        let here = file[s * SECTOR..(s + 1) * SECTOR]
+        if !here.eq(blank[s * SECTOR..(s + 1) * SECTOR]) && !here.all({ b => b == 0 }) { return false }
+    }
+    true
+}
+
+/// Finds the newest commit that checks out and rebuilds the state after it. The work depends on
+/// the length of the free-space log, which checkpoints bound, and not on the size of the data.
+priv fn recover(file: std.os.Fd, options: Options) -> Opened needs { std.sys.Fs } fails { Error } {
+    let file_len = file_size(file)?
+    let map = file_map(file)?
+    let found = try recover_from(map.view_of(), file_len)
+    let (r, space) = match move found {
+        .Ok(v) => v
+        .Err(e) => { unmap(move map); fail e }
+    }
+    let m = r.meta
+    let live = Snapshot {
+        txn: m.txn, page_count: m.page_count,
+        catalog: Tree { root: m.catalog, len: m.tables, longs: 0 },
+    }
+    let seen = Shared.new(seen_new(seen_goal(m.page_count)))
+    let idle = Vec.new_linear<Pages>()
+    idle.push_linear(Pages {
+        map, seen: seen.share(), page_size: m.page_size, page_count: m.page_count,
+        verify: options.verify_reads, as_of: m.txn,
+    })
+    let usage = space_usage(space)
+    let writer = Writer {
+        space, frames: frames_new(m.page_size), file_len,
+        slot: 1 - r.slot, durable: m.txn, settled: r.settled,
+        durable_pages: m.page_count, settled_pages: r.settled_pages,
+    }
+    let state = State {
+        live, readings: [], idle, seen, writer: .Some(writer), usage, poisoned: false, next_tx: 0,
+    }
+    Opened { state, page_size: m.page_size }
+}
+
+priv fn recover_from(file: [u8], file_len: u64) -> (Recovered, Space) fails { Error } {
+    let r = meta_recover(file)?
+    if file_len < r.meta.page_count * r.meta.page_size { fail corrupt(0, .Truncated) }
+    if r.meta.catalog != NO_REF && !ref_in_file(r.meta.catalog, r.meta.page_count) { fail corrupt(0, .Meta) }
+    let space = space_load(file, r.meta, r.settled)?
+    (r, space)
+}
+
+/// Room for twice the pages there are, so a growing database does not start over often.
+priv fn seen_goal(page_count: u64) -> u64 { std.num.max(page_count * 2, 16384) }
