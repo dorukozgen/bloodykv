@@ -46,17 +46,25 @@ priv struct Replay {
     page_count: u64
     txn: u64
     settled: u64
+    /// The first commit whose pages were not flushed before the record, or 0, and what it and those
+    /// after it took, each with the commit that did.
+    unflushed: u64
+    recent: Vec<(Run, u64)>
     started: bool
 }
 
-priv fn replay_new(settled: u64) -> Replay {
-    Replay { free: pageset_new(), late: [], page_count: 0, txn: 0, settled, started: false }
+priv fn replay_new(settled: u64, unflushed: u64) -> Replay {
+    Replay {
+        free: pageset_new(), late: [], page_count: 0, txn: 0, settled, unflushed, recent: [], started: false,
+    }
 }
 
 /// Applies one entry; answers false when it contradicts the state.
 priv fn replay_entry(mut r: Replay, op: u8, a: u64, b: u64) -> bool {
     if op == OP_BASE {
         if r.started || b < FIRST_PAGE || b >= PAGE_LIMIT { return false }
+        // A base does not say what its commit took, so nobody could check it.
+        if r.unflushed != 0 && a >= r.unflushed { return false }
         r.started = true
         r.txn = a
         r.page_count = b
@@ -78,7 +86,10 @@ priv fn replay_entry(mut r: Replay, op: u8, a: u64, b: u64) -> bool {
     }
     if a < FIRST_PAGE || b == 0 || a >= r.page_count || b > r.page_count - a { return false }
     let run = Run { start: a, len: b }
-    if op == OP_ALLOC { return pageset_remove(mut r.free, run) }
+    if op == OP_ALLOC {
+        if r.unflushed != 0 && r.txn >= r.unflushed { r.recent.push((run, r.txn)) }
+        return pageset_remove(mut r.free, run)
+    }
     if op != OP_RETIRE && op != OP_FREE { return false }
     if r.txn > r.settled {
         let last = r.late.len() - 1

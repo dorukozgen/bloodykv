@@ -40,6 +40,12 @@ pub linear struct WriteTx {
     priv settled: u64
     priv durable_pages: u64
     priv settled_pages: u64
+    priv session: u64
+    priv recorded: bool
+    priv unflushed_bytes: u64
+    priv unclear: bool
+    /// Whether this transaction has written any page yet.
+    priv wrote: bool
     priv file_len: u64
     priv max_dirty: u64
     /// The failure that left the trees half changed. Such a transaction can only be rolled back.
@@ -56,14 +62,19 @@ impl PageSource for WriteTx {
 }
 
 priv fn write_tx_new(move inner: Shared<Inner>, move pages: Pages, move writer: Writer, live: Snapshot, id: u64) -> WriteTx {
-    let Writer { space, frames, file_len, slot, durable, settled, durable_pages, settled_pages } = move writer
+    let Writer {
+        space, frames, file_len, slot, durable, settled, durable_pages, settled_pages, session, recorded,
+        unflushed_bytes, unclear,
+    } = move writer
+    let stamp = Stamp { txn: live.txn + 1, session: if recorded { session } else { 0 } }
     let claims = claims_new(space)
     let max_dirty = inner.with { i => i.options.max_dirty_bytes }
     WriteTx {
         inner,
-        work: Work { txn: live.txn + 1, durable, base: pages, frames, space, claims, path: [] },
+        work: Work { stamp, durable, base: pages, frames, space, claims, path: [] },
         live, catalog: live.catalog, tables: [], names: Map.new(), marks: [], next_mark: 0, id,
-        slot, durable, settled, durable_pages, settled_pages, file_len, max_dirty, broken: .None,
+        slot, durable, settled, durable_pages, settled_pages, session, recorded, unflushed_bytes, unclear,
+        wrote: false, file_len, max_dirty, broken: .None,
     }
 }
 

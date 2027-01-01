@@ -55,6 +55,11 @@ priv fn t_change(mut tx: WriteTx, mut w: T_World, mut rng: std.rand.Rng, shape: 
     }
 }
 
+/// Any of the ways to commit.
+priv fn t_durability(mut rng: std.rand.Rng) -> Durability {
+    match rng.below(5) { 0 => .Immediate, 1 | 2 => .Deferred, _ => .SingleFlush }
+}
+
 /// Whether the database holds exactly what the reference says.
 priv fn t_holds(db: Database, w: T_World) -> bool needs { std.sys.Fs } fails { Error } {
     db.read { mut tx =>

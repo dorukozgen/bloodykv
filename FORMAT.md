@@ -2,7 +2,8 @@
 
 This is the complete specification of a BloodyKV database file. A program that
 follows it can read and write databases without looking at the source. The
-format may still change before 1.0; every change raises the version.
+format may still change before 1.0. From the first release on, every change
+raises the version.
 
 All integers are little-endian unless stated otherwise. `a..b` means the bytes
 from offset `a` up to and not including `b`. LEB128 is the unsigned variable
@@ -16,6 +17,7 @@ length encoding, in its shortest form.
 - [Long values](#long-values)
 - [Catalog](#catalog)
 - [Free-space log](#free-space-log)
+- [Sessions and incomplete commits](#sessions-and-incomplete-commits)
 - [Creating, opening and committing](#creating-opening-and-committing)
 - [Limits](#limits)
 
@@ -33,8 +35,8 @@ the newest commit, exactly one of these:
 - unreferenced, and then listed by the free-space log.
 
 The file may be longer than the page count in the newest meta slot says. The
-excess means nothing. It is never shorter than the larger of the two slots'
-page counts.
+excess means nothing. It is never shorter than the page count of either slot,
+unless that slot's commit is [incomplete](#sessions-and-incomplete-commits).
 
 ## References
 
@@ -73,7 +75,9 @@ Each slot fills one page and describes one commit.
 | 72 | 8 | number of pages of the log |
 | 80 | 8 | how many of them the last checkpoint wrote |
 | 88 | 4 | length `t` of the log's tail |
-| 92 | 36 | reserved, 0 |
+| 92 | 4 | number of the [session](#sessions-and-incomplete-commits) that made the commit |
+| 96 | 8 | 0, or the number of the first commit whose pages were not flushed before this record; no higher than the commit's own |
+| 104 | 24 | reserved, 0 |
 | 128 | `t` | the tail of the log |
 | 128 + `t` | | zeros up to the end of the page |
 
@@ -95,7 +99,8 @@ Every page but the meta slots and the later pages of long values starts with:
 | 20 | 2 | length of the prefix in a node |
 | 22 | 2 | bytes at the end of a node that belong to cells, dead ones included |
 | 24 | 2 | how many of those no live cell uses |
-| 26 | 6 | reserved, 0 |
+| 26 | 2 | reserved, 0 |
+| 28 | 4 | number of the [session](#sessions-and-incomplete-commits) that wrote the page, or 0 |
 | 32 | 8 | link: see each kind |
 
 The checksum covers the whole page, except for long values, where it covers the
@@ -147,7 +152,7 @@ any leaf.
 A long value takes `ceil((40 + length) / page_size)` consecutive pages. The
 first starts with a page header of kind 3 whose link is the length of the
 value. The value follows at offset 40 and runs on through the later pages
-without further headers. What is left of the last page is zero.
+without further headers. What is left of the last page means nothing; write zeros.
 
 ## Catalog
 
@@ -198,6 +203,36 @@ the page: with commit `P` in the older slot, it may be reused if `T <= P`. Entri
 of a base with number `B` say only that the pages were retired by `B` at the
 latest, so they are treated as retired by `B`.
 
+## Sessions and incomplete commits
+
+A session is what one program does to a file from opening it to closing it. Its
+number is one more than that in the record it opened at, and stays at 2^32 - 1
+once it got there. A page carries the number of its session if a commit record
+with that number was on the disk before the transaction began which wrote it,
+and 0 otherwise.
+
+Let `u` be the field at offset 96 of a meta slot. If it is 0, everything the slot
+leads to was flushed before the slot was written. Otherwise the slot may have
+reached the disk without the pages of commits from `u` on. Its commit is
+complete only if
+
+- the file is as long as the page count says;
+- the free-space log can be read, does not contradict itself, and starts with a
+  base lower than `u`;
+- every page that a commit `c >= u` took, and that is still in use, is there. The
+  pages of such a run are nodes, pages of the log and long values, one after the
+  other. Each has to have the right checksum, `c` as the number of its commit, and
+  the session of the slot. A page is still in use if it is below the page count and
+  was not retired or taken again since.
+
+An incomplete commit counts as if its slot were not valid. It was never promised
+to anyone.
+
+A writer may set `u` only if its session's number is below 2^32 - 1 and was in a
+record on the disk before the commits from `u` on began, and if no place was written
+twice with the same numbers of commit and session since then. A transaction that was
+given up after it had written pages counts as well: the next one has the same number.
+
 ## Creating, opening and committing
 
 **Creating.** A new database is two meta slots, for commits 0 and 1, with two
@@ -211,14 +246,19 @@ created again.
 every page size has to be tried. A slot is valid if its magic bytes, page size
 and checksum are right. If either valid slot has an unknown version or feature,
 the file must not be written to. Otherwise the valid slot with the higher commit
-number is the current state.
+number is the current state, if that commit is complete, and the other slot if it
+is not.
 
-That slot may have been read from the system's memory and not be on the disk, even
-if a later flush succeeds. Write it again with the same bytes and flush before
-anything relies on it.
+What was read may have come from the system's memory and not be on the disk, even
+if a later flush succeeds. Before anything relies on it, write the slot again with
+the same bytes, and the pages that had to be there for its commit to be complete,
+and flush. If the other slot is not valid, or its commit not complete, write this
+commit to it as well: what the disk has there may be an older commit that leads to
+pages which are free by now.
 
 **Committing.** Write all new pages to places the rule above allows, flush them,
-write the meta slot that is not current, and flush that.
+write the meta slot that is not current, and flush that. The first flush may be left
+out if the slot says so, as described [above](#sessions-and-incomplete-commits).
 
 ## Limits
 

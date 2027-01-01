@@ -9,7 +9,8 @@ version may change the API or the file format.
 
 - Named tables of ordered binary keys and values in one file.
 - Read transactions on snapshots, and one write transaction at a time.
-- Immediate and deferred commits, savepoints, and transactions larger than their memory budget.
+- Immediate, single-flush and deferred commits, savepoints, and transactions larger than their memory
+  budget.
 - Ranges and prefixes from both ends.
 - Verification, statistics and compact copies.
 - A command-line tool, a guide and examples.

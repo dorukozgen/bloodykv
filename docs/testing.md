@@ -1,7 +1,7 @@
 # Testing
 
 ```sh
-blood test                                   # everything, about ten seconds
+blood test                                   # everything, less than half a minute
 blood test -k "power loss" --seeds 200       # one group of tests, with more histories
 blood test --release                         # the optimized build
 python3 tests/mutants.py                     # do the tests notice a broken engine?
@@ -35,6 +35,10 @@ fails once, in a run of its own, with an I/O error and with a full disk. The err
 truth: whether the transaction is stored, whether the handle can go on, and what a reopened
 database holds.
 
+**Single-flush commits** (`tests/single_flush_tests.blood`). They take part in all random histories. Some
+tests count flushes, and one puts back, page by page, what a lost session had written to the same places
+under the same commit number.
+
 **Failed flushes** (`tests/crash_tests.blood`). Linux goes on showing what it could not write, and never
 writes it. So each disk operation of a short history fails once, the database is opened again as by a
 program that was started again, commits some more, and then loses power anywhere after the new start.
@@ -46,9 +50,11 @@ reported, with the right page, or be in a place that means nothing. Damage in on
 keep another from being read.
 
 **The protocol** (`tests/protocol_tests.blood`). A model of the commit protocol and of the rule for
-reusing pages, with a reader, deferred commits, transactions given up half way, and a crash at any
-point with every subset of unflushed writes. It is small enough to go through all of the 111,636
-states it can reach. Seven ways of getting the protocol wrong are checked to be caught.
+reusing pages, with a reader, commits with two flushes, with one and with none, transactions given up half
+way, and a crash at any point with every subset of unflushed writes. It is small enough to go through all
+of the 645,827 states it can reach. In a second run with 1,145,156 states, a flush fails or the program is
+stopped, and starts again on a system that kept running. Fourteen ways of getting the protocol wrong are
+checked to be caught.
 
 ## Power loss
 
@@ -57,7 +63,8 @@ every write, resize and flush, in order. From that record it can put together an
 could have left behind:
 
 - what came before the last flush is there;
-- of what came after it, each 512-byte sector may be there or not, independently of all others;
+- of what came after it, each sector of 512 bytes, or in half of the files each block of 4096, may be
+  there or not, independently of all others;
 - the same goes for changes to the length of the file.
 
 The test runs a random history of transactions, and then, after every recorded operation, makes
@@ -74,8 +81,9 @@ Some of the files are crashed a second time while recovering from the first. A t
 the newest commit record as well, as a failing medium might, and must then open at the commit
 before it.
 
-There are four kinds of histories. Short ones are crashed after every single operation. Long ones,
-in which the free-space log outgrows the meta slot and restarts from a checkpoint, are sampled.
+There are five kinds of histories, and the database is closed and opened again now and then in all of
+them. Short ones are crashed after every single operation. Long ones, in which the free-space log outgrows
+the meta slot and restarts from a checkpoint, are sampled.
 
 ## Do the tests notice?
 
@@ -92,6 +100,13 @@ a time, in a copy of the repository, and runs the tests that should object:
 | Pages of deferred commits reused while a reader needs them | the same test for deferred commits |
 | Pages on disk taken for pages only deferred commits had | power loss |
 | The newest commit not written again when the database opens | power loss after a new start |
+| Only its record written again, and not the pages flushed along with it | the same test |
+| A commit taken back, and its record left there | the test with what a lost session left |
+| Single-flush commits believed without looking at their pages | power loss |
+| Pages of lost sessions taken for new ones | the test with what a lost session left |
+| A single flush although a place was written twice | the test that does so |
+| A single flush however much was written | the test that counts flushes of large commits |
+| Pages expected that were cut off the end of the file | the allocator tests |
 | The file cut shorter than the older record says | power loss, when the newest record is lost too |
 | The checksum bits of references ignored | the lost write test |
 | Page checksums ignored | the flipped bit test |
@@ -105,6 +120,11 @@ cannot change.
 One rule was missing from the engine itself. Every test stopped at a failed flush, and none went on with
 what it had left behind. The first that did lost databases
 ([decision 11](decisions.md#11-opening-a-database-writes-to-it)).
+
+And one mistake was found by reading the code: after a single-flush commit, pages that had come and gone
+at the end of the file were missed, and the commit was taken back, even by closing the database and opening
+it again. Random histories hardly ever get there. So the allocator's test now checks for each of its commits
+which pages would be expected, with garbage in all others, and finds this mistake within a few runs.
 
 ## What is not covered
 

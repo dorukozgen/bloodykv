@@ -20,9 +20,16 @@ pub struct Options {
 pub enum Durability {
     /// The transaction survives a crash or a power loss.
     Immediate
+    /// The same promise for one flush instead of two, in about half the time if the commit is small.
+    /// If the power fails before the flush returns, opening the database reads the pages of the
+    /// commit, and takes it back unless all of them are there. That trusts the checksum: somebody who
+    /// chooses the data and the moment of the failure could make half a commit look whole. Damage to
+    /// those pages later on also takes the commit back instead of being reported, until the next one
+    /// is durable. Where one flush is not enough, such as for more than 1 MiB, this uses two.
+    SingleFlush
     /// The transaction is visible to everyone who begins after it, but a crash of the program or
-    /// of the system takes the database back to its last immediate commit. The next immediate
-    /// commit, [[Database.sync]] or [[Database.close]] makes it durable.
+    /// of the system takes the database back to its last durable commit. The next commit of another
+    /// kind, [[Database.sync]] or [[Database.close]] makes it durable.
     Deferred
 }
 

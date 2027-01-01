@@ -7,7 +7,8 @@ namespace bloodykv
 priv struct Step { frame: u64, child: u64 }
 
 priv struct Work {
-    txn: u64
+    /// What every page this transaction writes is stamped with.
+    stamp: Stamp
     /// The newest durable commit when the transaction began. Pages written since are in no
     /// snapshot that a crash could bring back.
     durable: u64
@@ -41,7 +42,7 @@ priv fn work_page_size(w: Work) -> u64 { w.frames.page_size }
 /// Lets go of `n` pages of the file. Pages this transaction wrote itself are free at once;
 /// others must wait for the snapshots that can still reach them.
 priv fn work_release(mut w: Work, number: u64, n: u64, written_by: u64) fails { Error } {
-    if written_by == w.txn {
+    if written_by == w.stamp.txn {
         space_return(mut w.space, mut w.claims, number, n)?
     } else if written_by > w.durable {
         claims_retire_young(mut w.claims, number, n)

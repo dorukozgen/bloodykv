@@ -25,6 +25,42 @@ priv fn t_retire(mut c: Claims, run: Run, written: [u64], durable: u64) {
     }
 }
 
+/// Puts pages into the image as the transaction with this stamp would write them.
+priv fn t_write_pages(mut image: Vec<u8>, pages: PageSet, page_size: u64, stamp: Stamp) {
+    for run in pageset_runs(pages) {
+        for p in run.start..run.start + run.len {
+            while image.len() < (p + 1) * page_size { image.push(0) }
+            let page: Vec<u8> = Vec.filled(page_size, 0)
+            page[AT_KIND] = KIND_LEAF
+            let _ = page_seal(mut page.view_of_mut(), p, stamp)
+            let _ = std.slice.copy_bytes(mut image.slice_mut(p * page_size, (p + 1) * page_size), page)
+        }
+    }
+}
+
+/// Loads a commit as if it had been flushed once, together with the deferred ones since `durable`.
+/// That works if and only if every page they wrote that is still in use is what they wrote, whatever
+/// has become of all the others.
+priv fn t_check_single(image: [u8], meta: Meta, space: Space, used: PageSet, written: [u64], durable: u64, unclear: bool, mut rng: std.rand.Rng) fails { Error } {
+    let size = meta.page_size
+    let file = image[..space.page_count * size].to_vec()
+    for run in t_unreferenced(space)? { for i in run.start * size..(run.start + run.len) * size { file[i] = 0xff } }
+    let single = Meta { unflushed: durable + 1, tail: meta.tail.clone(), ..meta }
+    let loaded = try space_load(file, single, durable)
+    if unclear { assert loaded.is_err(); return }
+    let .Ok((_, recent)) = loaded else { assert false; return }
+    let expected: Vec<u64> = []
+    for p in FIRST_PAGE..space.page_count {
+        let in_log = space.chain.any({ r => ref_number(r) == p })
+        if written[p] > durable && (in_log || pageset_has(used, p)) { expected.push(p) }
+    }
+    assert recent.len() == expected.len() && recent.all({ o => expected.contains(o.number) })
+    if expected.is_empty() { return }
+    let at = if rng.below(2) == 0 { AT_TXN } else { rng.below(size) }
+    file[expected[rng.below(expected.len())] * size + at] ^= 1
+    assert (try space_load(file, single, durable)).is_err()
+}
+
 test "the allocator never reuses a page a snapshot still needs, and its log replays exactly" (seed: u64) {
     let rng = std.rand.seeded(seed)
     let page_size: u64 = 4096
@@ -39,6 +75,8 @@ test "the allocator never reuses a page a snapshot still needs, and its log repl
     let (txn, durable, settled) = (0u64, 0u64, 0u64)
     let reader: Option<u64> = .None
     let (restarts, deferred) = (0u64, 0u64)
+    // Whether the log started over since the newest durable commit.
+    let unclear = false
     for _ in 0u64..500 {
         let next = txn + 1
         let needed: Vec<u64> = [settled, durable, reader ?? durable]
@@ -74,19 +112,22 @@ test "the allocator never reuses a page a snapshot still needs, and its log repl
             assert t_unreferenced(space)? == before && space.free.count == before_free
             used = t_clone_set(snapshots[snapshots.len() - 1].used)
         } else {
-            let plan = space_plan(mut space, mut claims, next, page_size, tail_room)?
-            if plan.chain.len() < space.chain.len() { restarts += 1 }
+            let plan = space_plan(mut space, mut claims, Stamp { txn: next, session: 0 }, page_size, tail_room)?
+            if plan.restarted { restarts += 1; unclear = true }
             let head = if plan.chain.is_empty() { NO_REF } else { plan.chain[plan.chain.len() - 1] }
             let meta = Meta {
                 page_size, txn: next, page_count: plan.page_count, catalog: 0, tables: 0,
-                log_head: head, log_pages: plan.chain.len(), base_pages: plan.base_pages, tail: plan.tail.clone(),
+                log_head: head, log_pages: plan.chain.len(), base_pages: plan.base_pages, session: 0, unflushed: 0,
+                tail: plan.tail.clone(),
             }
             assert plan.tail.len() <= tail_room
             for (number, page) in plan.pages {
                 for s in snapshots { assert !pageset_has(s.used, number) }
                 while image.len() < (number + 1) * page_size { image.push(0) }
                 let _ = std.slice.copy_bytes(mut image.slice_mut(number * page_size, (number + 1) * page_size), page)
+                written[number] = next
             }
+            t_write_pages(mut image, mine, page_size, Stamp { txn: next, session: 0 })
             while image.len() < plan.page_count * page_size { image.push(0) }
             space_apply(mut space, move plan, next, durable)?
             for run in pageset_runs(mine) { for p in run.start..run.start + run.len { written[p] = next } }
@@ -97,7 +138,8 @@ test "the allocator never reuses a page a snapshot still needs, and its log repl
             if rng.below(3) == 0 {
                 deferred += 1
             } else {
-                let loaded = space_load(image, meta, durable)?
+                let (loaded, recent) = space_load(image, meta, durable)?
+                assert recent.is_empty()
                 assert t_unreferenced(loaded)? == t_unreferenced(space)? && loaded.page_count == space.page_count
                 assert loaded.pending_pages == runs_pages(t_unreferenced(loaded)?) - loaded.free.count
                 for batch in loaded.pending { assert batch.txn > durable }
@@ -105,8 +147,10 @@ test "the allocator never reuses a page a snapshot still needs, and its log repl
                 for s in snapshots {
                     if s.txn == durable { for run in pageset_runs(s.used) { for p in run.start..run.start + run.len { assert !pageset_has(loaded.free, p) } } }
                 }
+                t_check_single(image, meta, space, used, written, durable, unclear, mut rng)?
                 settled = durable
                 durable = next
+                unclear = false
             }
             if rng.below(8) == 0 { reader = if reader.is_some() { .None } else { .Some(txn) } }
         }
@@ -131,7 +175,7 @@ priv fn t_same_pages(rounds: u64, all_deferred: bool) -> u64 fails { Error } {
         }
         held.clear()
         for _ in 0u64..10 { held.push(space_take(mut space, mut claims, 1)?) }
-        let plan = space_plan(mut space, mut claims, txn, 4096, meta_tail_room(4096))?
+        let plan = space_plan(mut space, mut claims, Stamp { txn, session: 0 }, 4096, meta_tail_room(4096))?
         space_apply(mut space, move plan, txn, durable)?
         if !all_deferred { settled = durable; durable = txn }
     }
@@ -159,11 +203,11 @@ test "a log that contradicts itself is refused" {
     for ops in cases {
         let stream = std.bytes.Bytes.new()
         for (op, a, b) in ops { log_push(mut stream, op, a, b) }
-        let r = replay_new(0)
+        let r = replay_new(0, 0)
         assert !replay_stream(mut r, stream)
     }
-    let r = replay_new(0)
+    let r = replay_new(0, 0)
     assert !replay_stream(mut r, [OP_BASE, 1, 4, OP_FREE, 2])
-    let r = replay_new(0)
+    let r = replay_new(0, 0)
     assert !replay_stream(mut r, [])
 }

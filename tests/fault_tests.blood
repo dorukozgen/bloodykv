@@ -49,7 +49,7 @@ priv fn t_fail_history(r: Recorder, seed: u64) needs { std.sys.Fs } fails { Erro
                     .Err(_) => { assert false; break }
                     .Ok(.Stored { how }) => {
                         world = next
-                        if how is .Immediate { durable = world.clone() }
+                        if !(how is .Deferred) { durable = world.clone() }
                     }
                     .Ok(.Refused { after }) => {
                         assert !before
@@ -102,7 +102,7 @@ priv fn t_fail_step(r: Recorder, db: Database, world: T_World, mut next: T_World
         t_assert_world(db, world)?
         return .Refused { after: .Usable }
     }
-    let how: Durability = if rng.below(3) == 0 { .Deferred } else { .Immediate }
+    let how = t_durability(mut rng)
     match (try tx.commit_with(how)) {
         .Ok(_) => .Stored { how }
         .Err(e) => {

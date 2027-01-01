@@ -22,6 +22,8 @@ priv const META_AT_LOG_HEAD: u64 = 64
 priv const META_AT_LOG_PAGES: u64 = 72
 priv const META_AT_BASE_PAGES: u64 = 80
 priv const META_AT_TAIL_LEN: u64 = 88
+priv const META_AT_SESSION: u64 = 92
+priv const META_AT_UNFLUSHED: u64 = 96
 
 @inline
 priv fn is_magic(p: [u8]) -> bool { p.len() >= 8 && p[..8].eq(b"BLOODYKV") }
@@ -37,6 +39,12 @@ priv struct Meta {
     log_head: u64
     log_pages: u64
     base_pages: u64
+    /// How many times the file was opened and committed to. Pages carry the number of the session
+    /// that wrote them, once it is on disk.
+    session: u64
+    /// If not 0, the pages of this commit and later ones were flushed along with the record and not
+    /// before it. Whoever opens the file has to see whether they are all there.
+    unflushed: u64
     tail: std.bytes.Bytes
 }
 
@@ -75,6 +83,8 @@ priv fn meta_encode_into(mut p: [u8], m: Meta, slot: u64) {
     std.bytes.store_u64_le_slice(mut p, META_AT_LOG_PAGES, m.log_pages)
     std.bytes.store_u64_le_slice(mut p, META_AT_BASE_PAGES, m.base_pages)
     std.bytes.store_u32_le_slice(mut p, META_AT_TAIL_LEN, m.tail.len().to_u32())
+    std.bytes.store_u32_le_slice(mut p, META_AT_SESSION, m.session.to_u32())
+    std.bytes.store_u64_le_slice(mut p, META_AT_UNFLUSHED, m.unflushed)
     let _ = std.slice.copy_bytes(mut p[META_FIXED..META_FIXED + m.tail.len()], m.tail)
     let sum = meta_sum(p, slot)
     std.bytes.store_u64_le_slice(mut p, META_AT_CHECKSUM, sum)
@@ -92,19 +102,25 @@ priv fn meta_decode(p: [u8], slot: u64) -> Slot {
     if version != FORMAT_VERSION || features != 0 { return .Newer { version, features } }
     let tail_len = std.bytes.load_u32_le(p, META_AT_TAIL_LEN).to_u64()
     let page_count = std.bytes.load_u64_le(p, META_AT_PAGE_COUNT)
-    if tail_len > meta_tail_room(page_size) || page_count < FIRST_PAGE || page_count >= PAGE_LIMIT { return .Damaged }
+    let txn = std.bytes.load_u64_le(p, META_AT_TXN)
+    let unflushed = std.bytes.load_u64_le(p, META_AT_UNFLUSHED)
+    if tail_len > meta_tail_room(page_size) || page_count < FIRST_PAGE || page_count >= PAGE_LIMIT || unflushed > txn {
+        return .Damaged
+    }
     let tail = std.bytes.Bytes.new()
     tail.push_bytes(page[META_FIXED..META_FIXED + tail_len])
     .Valid {
         meta: Meta {
             page_size,
-            txn: std.bytes.load_u64_le(p, META_AT_TXN),
+            txn,
             page_count,
             catalog: std.bytes.load_u64_le(p, META_AT_CATALOG),
             tables: std.bytes.load_u64_le(p, META_AT_TABLES),
             log_head: std.bytes.load_u64_le(p, META_AT_LOG_HEAD),
             log_pages: std.bytes.load_u64_le(p, META_AT_LOG_PAGES),
             base_pages: std.bytes.load_u64_le(p, META_AT_BASE_PAGES),
+            session: std.bytes.load_u32_le(p, META_AT_SESSION).to_u64(),
+            unflushed,
             tail,
         },
     }
@@ -159,4 +175,13 @@ priv fn meta_recover(file: [u8]) -> Recovered fails { Error } {
         (.Foreign, _) => fail Error.NotADatabase
         (.Damaged, _) => fail corrupt(0, .Meta)
     }
+}
+
+/// The other commit record, for when the newest turns out to lead to pages that are not there.
+priv fn meta_older(file: [u8], newest: Recovered) -> Option<Recovered> {
+    let slot = 1 - newest.slot
+    let .Valid { meta } = meta_decode(file[slot * newest.meta.page_size..], slot) else { return .None }
+    if meta.page_size != newest.meta.page_size { return .None }
+    let (t, n) = (meta.txn, meta.page_count)
+    .Some(recovered(move meta, slot, t, n))
 }

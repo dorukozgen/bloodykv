@@ -28,7 +28,7 @@ priv fn work_place(mut w: Work, r: u64, longs: bool, mut out: Vec<Outgoing>) -> 
         }
     }
     let number = space_take(mut w.space, mut w.claims, 1)?
-    let placed = page_seal(mut buf.view_of_mut(), number, w.txn)
+    let placed = page_seal(mut buf.view_of_mut(), number, w.stamp)
     out.push(Outgoing { number, buf })
     placed
 }
@@ -36,13 +36,13 @@ priv fn work_place(mut w: Work, r: u64, longs: bool, mut out: Vec<Outgoing>) -> 
 priv fn work_place_long(mut w: Work, head: u64, len: u64, mut out: Vec<Outgoing>) -> u64 fails { Error } {
     let buf = frames_take(mut w.frames, ref_frame(head))
     let number = space_take(mut w.space, mut w.claims, overflow_pages(len, work_page_size(w)))?
-    let placed = long_seal(mut buf.view_of_mut(), len, number, w.txn)
+    let placed = long_seal(mut buf.view_of_mut(), len, number, w.stamp)
     out.push(Outgoing { number, buf })
     placed
 }
 
-priv fn long_seal(mut p: [u8], len: u64, number: u64, txn: u64) -> u64 {
-    page_seal(mut p[..PAGE_HEADER + len], number, txn)
+priv fn long_seal(mut p: [u8], len: u64, number: u64, stamp: Stamp) -> u64 {
+    page_seal(mut p[..PAGE_HEADER + len], number, stamp)
 }
 
 priv fn leaf_set_head(mut p: [u8], i: u64, head: u64) {

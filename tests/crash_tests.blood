@@ -20,21 +20,33 @@ priv fn t_record(start: Vec<u8>, mut h: T_History, mut rng: std.rand.Rng, commit
     t_recorded(move r)
 }
 
+/// Commits random transactions, and now and then closes the database and opens it again.
 priv fn t_commits(mut h: T_History, mut rng: std.rand.Rng, commits: u64, shape: T_Shape, dirty: u64, r: Recorder) needs { std.sys.Fs } fails { Error } {
+    let left = commits
+    while left > 0 {
+        let some = std.num.min(left, 1 + rng.below(12))
+        t_session(mut h, mut rng, some, shape, dirty, r)?
+        left -= some
+    }
+}
+
+priv fn t_session(mut h: T_History, mut rng: std.rand.Rng, commits: u64, shape: T_Shape, dirty: u64, r: Recorder) needs { std.sys.Fs } fails { Error } {
     let db = Database.open_with(DISK_PATH, Options { max_dirty_bytes: dirty })?
     defer { let _ = try Database.close(move db) }
+    // Closing it made every commit durable, and what it shows now is on the disk.
+    assert db.stats()?.version == h.first + h.worlds.len() - 1
     t_promise(r, h.first + h.worlds.len() - 1)
     for _ in 0..commits {
         let next = h.worlds[h.worlds.len() - 1].clone()
         let tx = db.begin_write()?
         let changed = (try t_change(mut tx, mut next, mut rng, shape)).is_ok()
-        let how: Durability = if rng.below(4) == 0 { .Deferred } else { .Immediate }
+        let how = t_durability(mut rng)
         if rng.below(8) == 0 { tx.rollback(); continue }
         let version = tx.commit_with(how)?
         assert changed
         if version == h.first + h.worlds.len() { h.worlds.push(next) }
         assert version == h.first + h.worlds.len() - 1
-        if how is .Immediate { t_promise(r, version) }
+        if !(how is .Deferred) { t_promise(r, version) }
     }
 }
 
@@ -53,7 +65,7 @@ priv fn t_recover(file: Vec<u8>, promised: u64, h: T_History, seed: u64) -> u64 
         for _ in 0u64..3 {
             let tx = db.begin_write()?
             let ok = (try t_change(mut tx, mut w, mut rng, T_Shape { keys: 40, steps: 12, long_in: 20 })).is_ok()
-            let _ = tx.commit()?
+            let _ = tx.commit_with(t_durability(mut rng))?
             assert ok
         }
         let _ = db.verify()?
@@ -146,6 +158,13 @@ test "power loss anywhere, a long history of scattered changes" (seed: u64) {
     }
 }
 
+// Mostly long values that come and go, so that the file grows and gives up pages at its end.
+test "power loss anywhere, a file that grows and shrinks" (seed: u64) {
+    provide { std.sys.MemFs } {
+        assert t_crash_history(seed + 400, 40, T_Shape { keys: 12, steps: 3, long_in: 2 }, 2)? > 50
+    }
+}
+
 /// Commits until the disk fails. Answers the state of a commit that was left in doubt.
 priv fn t_until_failure(mut h: T_History, mut rng: std.rand.Rng, shape: T_Shape, r: Recorder) -> Option<T_World> needs { std.sys.Fs } fails { Error } {
     let db = match (try Database.open(DISK_PATH)) {
@@ -158,11 +177,11 @@ priv fn t_until_failure(mut h: T_History, mut rng: std.rand.Rng, shape: T_Shape,
         let next = h.worlds[h.worlds.len() - 1].clone()
         let tx = db.begin_write()?
         t_change(mut tx, mut next, mut rng, shape) catch { e => { tx.rollback(); fail e } }
-        let how: Durability = if rng.below(4) == 0 { .Deferred } else { .Immediate }
+        let how = t_durability(mut rng)
         match (try tx.commit_with(how)) {
             .Ok(version) => {
                 if version == h.first + h.worlds.len() { h.worlds.push(next) }
-                if how is .Immediate { t_promise(r, version) }
+                if !(how is .Deferred) { t_promise(r, version) }
             }
             .Err(.CommitUnknown) => return .Some(next)
             .Err(e) => return if e is .Io { op: .Sync, .. } { .None } else { continue }

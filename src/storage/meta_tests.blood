@@ -3,7 +3,7 @@ namespace bloodykv
 priv fn t_meta(page_size: u64, txn: u64) -> Meta {
     let tail = std.bytes.Bytes.new()
     log_push(mut tail, OP_BASE, txn, FIRST_PAGE)
-    Meta { page_size, txn, page_count: FIRST_PAGE, catalog: 0, tables: 0, log_head: 0, log_pages: 0, base_pages: 0, tail }
+    Meta { page_size, txn, page_count: FIRST_PAGE, catalog: 0, tables: 0, log_head: 0, log_pages: 0, base_pages: 0, session: 0, unflushed: 0, tail }
 }
 
 priv fn t_file(page_size: u64, a: u64, b: u64) -> Vec<u8> {
@@ -73,5 +73,14 @@ test "a record that was read is written again byte by byte the same" {
         let file = t_file(size, 8, 9)
         let r = meta_recover(file)?
         assert file.view_of()[r.slot * size..(r.slot + 1) * size].eq(meta_encode(r.meta, r.slot))
+    }
+}
+
+test "a record cannot speak of unflushed commits after its own" {
+    for (unflushed, newest) in [(0u64, 9u64), (9, 9), (10, 8)] {
+        let file = t_file(4096, 8, 9)
+        file.put_u64_le(4096 + META_AT_UNFLUSHED, unflushed)
+        t_resum(mut file, 1)
+        assert meta_recover(file)?.meta.txn == newest
     }
 }

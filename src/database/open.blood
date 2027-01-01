@@ -42,7 +42,7 @@ priv fn blank_image(page_size: u64) -> Vec<u8> {
         log_push(mut tail, OP_BASE, slot, FIRST_PAGE)
         image.push_bytes(meta_encode(Meta {
             page_size, txn: slot, page_count: FIRST_PAGE, catalog: NO_REF, tables: 0,
-            log_head: NO_REF, log_pages: 0, base_pages: 0, tail,
+            log_head: NO_REF, log_pages: 0, base_pages: 0, session: 0, unflushed: 0, tail,
         }, slot))
     }
     image
@@ -90,8 +90,8 @@ priv fn recover(file: std.os.Fd, path: str, options: Options) -> Opened needs { 
     let file_len = file_size(file)?
     let map = file_map(file)?
     let found = try {
-        let (r, space) = recover_from(map.view_of(), file_len)?
-        settle(file, path, r)?
+        let (r, space, recent) = recover_from(map.view_of(), file_len)?
+        settle(file, path, r, mut recent)?
         (r, space)
     }
     let (r, space) = match move found {
@@ -114,6 +114,7 @@ priv fn recover(file: std.os.Fd, path: str, options: Options) -> Opened needs { 
         space, frames: frames_new(m.page_size), file_len,
         slot: 1 - r.slot, durable: m.txn, settled: r.settled,
         durable_pages: m.page_count, settled_pages: r.settled_pages,
+        session: std.num.min(m.session + 1, LAST_SESSION), recorded: false, unflushed_bytes: 0, unclear: false,
     }
     let state = State {
         live, readings: [], idle, seen, writer: .Some(writer), usage, poisoned: false, next_tx: 0,
@@ -121,12 +122,27 @@ priv fn recover(file: std.os.Fd, path: str, options: Options) -> Opened needs { 
     Opened { state, page_size: m.page_size }
 }
 
-priv fn recover_from(file: [u8], file_len: u64) -> (Recovered, Space) fails { Error } {
-    let r = meta_recover(file)?
+/// Answers the commit to open at, the allocator as of then, and copies of the pages that were flushed
+/// along with its record and not before it.
+priv fn recover_from(file: [u8], file_len: u64) -> (Recovered, Space, Vec<Outgoing>) fails { Error } {
+    let newest = meta_recover(file)?
+    match (try recover_at(file, file_len, newest)) {
+        .Ok((space, recent)) => (newest, space, recent)
+        .Err(e) => {
+            // Only a record that was flushed together with its pages can have got there without
+            // them, and then nobody was promised anything. Everything else is damage.
+            if newest.meta.unflushed == 0 { fail e }
+            let .Some(older) = meta_older(file, newest) else { fail e }
+            let (space, recent) = recover_at(file, file_len, older)?
+            (older, space, recent)
+        }
+    }
+}
+
+priv fn recover_at(file: [u8], file_len: u64, r: Recovered) -> (Space, Vec<Outgoing>) fails { Error } {
     if file_len < r.meta.page_count * r.meta.page_size { fail corrupt(0, .Truncated) }
     if r.meta.catalog != NO_REF && !ref_in_file(r.meta.catalog, r.meta.page_count) { fail corrupt(0, .Meta) }
-    let space = space_load(file, r.meta, r.settled)?
-    (r, space)
+    space_load(file, r.meta, r.settled)?
 }
 
 /// Makes sure that the commit the file opens at is on the disk, before anyone relies on it and before
@@ -136,10 +152,17 @@ priv fn recover_from(file: [u8], file_len: u64) -> (Recovered, Space) fails { Er
 /// before its flush returned, or the flush failed. Linux then takes the pages it could not write for
 /// written: it goes on showing them, until it needs the memory, and the next flush succeeds without
 /// them. So it takes more than a flush. The record is written again as it was read, which gives the
-/// very same bytes and cannot hurt one that is there already. What it leads to had been flushed
-/// before it was written for the first time.
-priv fn settle(file: std.os.Fd, path: str, r: Recovered) needs { std.sys.Fs } fails { Error } {
-    file_write(file, r.slot * r.meta.page_size, meta_encode(r.meta, r.slot))?
+/// very same bytes and cannot hurt one that is there already. So are the `recent` pages, which were
+/// flushed along with it. Everything else it leads to had been flushed before it was written for the
+/// first time.
+priv fn settle(file: std.os.Fd, path: str, r: Recovered, mut recent: Vec<Outgoing>) needs { std.sys.Fs } fails { Error } {
+    recent.push(Outgoing { number: r.slot, buf: meta_encode(r.meta, r.slot) })
+    // The other slot holds a commit that was never finished, or nothing usable. It gets this record as
+    // well, so that there are two whole ones again. The disk may even have an older commit there, whose
+    // pages nobody would look after.
+    if r.settled == r.meta.txn { recent.push(Outgoing { number: 1 - r.slot, buf: meta_encode(r.meta, 1 - r.slot) }) }
+    recent.sort_by { a, b => a.number.cmp(b.number) }
+    write_runs(file, r.meta.page_size, recent)?
     file_flush(file, file_traits(file))?
     // If nothing was ever committed to the file, its name may be just as new.
     if r.meta.txn < META_SLOTS { file_sync_parent(path)? }
