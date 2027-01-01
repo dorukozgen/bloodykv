@@ -1,0 +1,18 @@
+# Blood build products and local stores
+/.blood/
+/target/
+/dist/
+*.o
+*.ll
+*.profraw
+*.profdata
+
+# Databases and benchmark output created while developing
+*.bkv
+/bench-out/
+
+# Editors and operating systems
+.DS_Store
+.idea/
+.vscode/
+*.swp
