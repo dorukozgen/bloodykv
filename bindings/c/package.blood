@@ -1,0 +1,13 @@
+/// `bloodykv_c`: BloodyKV for programs in C, and for whatever else can call C. See docs/c.md.
+///
+/// The only package here that may have anything to do with foreign code. All it does with that
+/// permission is to give its functions names that C can link to: it calls no foreign function, and
+/// has no `unsafe` code either.
+Package {
+    name: "bloodykv_c"
+    version: "0.1.0"
+    src: "."
+    caps: [.Clock, .Fs]
+    deps: [Dep { name: "bloodykv", caps: [.Fs] }]
+    ffi: Ffi { symbols: ["bkv_*"] }
+}

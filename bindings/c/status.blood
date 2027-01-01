@@ -1,0 +1,135 @@
+/// What the functions answer: a number for every outcome, and a text for every number.
+///
+/// The comments on everything public in this package are written for readers of the C header, where
+/// `tools/header.py` puts them.
+namespace bkv
+
+/// The call broke off. Most often a pointer was NULL, or two buffers overlapped, where that is not allowed:
+/// then nothing was done. Otherwise memory ran out, or the library has a bug. `bkv_last_trap_msg` says
+/// more, but only until the next call.
+@export("BKV_TRAPPED") pub const TRAPPED: i32 = 0
+/// Done. This is not 0, because 0 is what a call that broke off answers.
+@export("BKV_OK") pub const OK: i32 = 1
+/// The table has no entry with this key, or the range has no more entries.
+@export("BKV_NOT_FOUND") pub const NOT_FOUND: i32 = 2
+/// A buffer is too small. The lengths say what is needed, and nothing was copied.
+@export("BKV_BUFFER_TOO_SMALL") pub const BUFFER_TOO_SMALL: i32 = 3
+/// What the handle stood for is closed or has ended, or the handle is of another kind.
+@export("BKV_INVALID_HANDLE") pub const INVALID_HANDLE: i32 = 4
+/// Another call is using the handle just now, or was when it broke off. Nothing was done.
+@export("BKV_BUSY") pub const BUSY: i32 = 5
+/// A read transaction cannot do this. It goes on.
+@export("BKV_READ_ONLY") pub const READ_ONLY: i32 = 6
+/// A number has no meaning here, or a path is not UTF-8.
+@export("BKV_INVALID_ARGUMENT") pub const INVALID_ARGUMENT: i32 = 7
+/// There is no room for another handle: 65,535 databases and transactions can be open at a time.
+@export("BKV_TOO_MANY_HANDLES") pub const TOO_MANY_HANDLES: i32 = 8
+/// A write transaction is open, and the call may not wait for it or would wait forever.
+@export("BKV_WRITER_ACTIVE") pub const WRITER_ACTIVE: i32 = 9
+/// The database is open already, here or in another process.
+@export("BKV_LOCKED") pub const LOCKED: i32 = 10
+/// There is no file at the path, and none may be created.
+@export("BKV_NO_DATABASE") pub const NO_DATABASE: i32 = 11
+/// The file is not a BloodyKV database.
+@export("BKV_NOT_A_DATABASE") pub const NOT_A_DATABASE: i32 = 12
+/// The file was written by a version with another file format.
+@export("BKV_UNSUPPORTED_FORMAT") pub const UNSUPPORTED_FORMAT: i32 = 13
+/// The page size is not a power of two from 4096 to 65536.
+@export("BKV_INVALID_PAGE_SIZE") pub const INVALID_PAGE_SIZE: i32 = 14
+/// The name of a table is empty, longer than 255 bytes or not UTF-8.
+@export("BKV_INVALID_TABLE_NAME") pub const INVALID_TABLE_NAME: i32 = 15
+/// No table has this name.
+@export("BKV_TABLE_NOT_FOUND") pub const TABLE_NOT_FOUND: i32 = 16
+/// There is a table with this name already.
+@export("BKV_TABLE_EXISTS") pub const TABLE_EXISTS: i32 = 17
+/// The key is longer than the page size allows: 988 bytes for pages of 4096 bytes.
+@export("BKV_KEY_TOO_LARGE") pub const KEY_TOO_LARGE: i32 = 18
+/// The value has 4 GiB or more.
+@export("BKV_VALUE_TOO_LARGE") pub const VALUE_TOO_LARGE: i32 = 19
+/// The file is damaged. A transaction that was changing something can only be rolled back.
+@export("BKV_CORRUPT") pub const CORRUPT: i32 = 20
+/// The disk or the quota is full. The transaction is rolled back, and the database goes on.
+@export("BKV_DISK_FULL") pub const DISK_FULL: i32 = 21
+/// The disk did not take what was written. The transaction is rolled back, and the database only
+/// reads until it is closed and opened again.
+@export("BKV_SYNC_FAILED") pub const SYNC_FAILED: i32 = 22
+/// The transaction is stored or it is not. Close the database, open it again and look: what it shows
+/// then is stored.
+@export("BKV_COMMIT_UNKNOWN") pub const COMMIT_UNKNOWN: i32 = 23
+/// The database only reads since an earlier failure. Close it and open it again. When closing answers
+/// this, deferred commits are lost.
+@export("BKV_POISONED") pub const POISONED: i32 = 24
+/// The operating system or the file system lacks something that the library needs.
+@export("BKV_UNSUPPORTED") pub const UNSUPPORTED: i32 = 25
+
+/// Why a call did not do what it was asked to, where the engine has nothing to do with it.
+@derive(Copy)
+priv struct Refused { status: i32 }
+
+/// The status for a failure of the engine. What the operating system refuses keeps its number, as a
+/// negative one.
+priv fn status_of(e: bloodykv.Error) -> i32 {
+    match e {
+        .InvalidPageSize { .. } => INVALID_PAGE_SIZE
+        .KeyTooLarge { .. } => KEY_TOO_LARGE
+        .ValueTooLarge { .. } => VALUE_TOO_LARGE
+        .InvalidTableName => INVALID_TABLE_NAME
+        .TableNotFound => TABLE_NOT_FOUND
+        .TableExists => TABLE_EXISTS
+        .StaleTable => INVALID_HANDLE
+        .WriterActive => WRITER_ACTIVE
+        .Locked => LOCKED
+        .NotFound => NO_DATABASE
+        .NotADatabase => NOT_A_DATABASE
+        .UnsupportedFormat { .. } => UNSUPPORTED_FORMAT
+        .Corrupt { .. } => CORRUPT
+        .DiskFull => DISK_FULL
+        .Io { op: .Sync, .. } => SYNC_FAILED
+        .Io { code, .. } => if code > 0 { -code } else { -std.os.EIO }
+        .Unsupported { .. } => UNSUPPORTED
+        .CommitUnknown => COMMIT_UNKNOWN
+        .Poisoned => POISONED
+        // Only functions that are not in this interface fail like this.
+        .Exists | .KeyExists | .StaleSavepoint => INVALID_ARGUMENT
+    }
+}
+
+/// A short text for a status, for people to read. It is never NULL and never has to be freed. A
+/// negative status is an error number of the operating system, and `strerror(-status)` knows more.
+@export("bkv_message")
+pub fn message(status: i32) -> std.ffi.CStr {
+    if status < 0 { return c"the operating system refused a file operation" }
+    match status {
+        TRAPPED => c"the call broke off"
+        OK => c"done"
+        NOT_FOUND => c"there is no such entry, or there are no more"
+        BUFFER_TOO_SMALL => c"a buffer is too small"
+        INVALID_HANDLE => c"the handle is closed, or of another kind"
+        BUSY => c"another call is using the handle"
+        READ_ONLY => c"a read transaction cannot do this"
+        INVALID_ARGUMENT => c"an argument has no meaning here"
+        TOO_MANY_HANDLES => c"there is no room for another handle"
+        WRITER_ACTIVE => c"a write transaction is open"
+        LOCKED => c"the database is open elsewhere"
+        NO_DATABASE => c"there is no database at the path"
+        NOT_A_DATABASE => c"the file is not a BloodyKV database"
+        UNSUPPORTED_FORMAT => c"the file has the format of another version"
+        INVALID_PAGE_SIZE => c"the page size is not a power of two from 4096 to 65536"
+        INVALID_TABLE_NAME => c"the name of a table has 1 to 255 bytes and is UTF-8"
+        TABLE_NOT_FOUND => c"there is no such table"
+        TABLE_EXISTS => c"the table exists already"
+        KEY_TOO_LARGE => c"the key is too long"
+        VALUE_TOO_LARGE => c"the value is too long"
+        CORRUPT => c"the file is damaged"
+        DISK_FULL => c"the disk is full"
+        SYNC_FAILED => c"the disk did not take what was written"
+        COMMIT_UNKNOWN => c"the transaction may or may not be stored"
+        POISONED => c"the database only reads since an earlier failure"
+        UNSUPPORTED => c"the system lacks something that the library needs"
+        _ => c"this is no status of BloodyKV"
+    }
+}
+
+/// The version of the library, such as "0.1.0". It never has to be freed.
+@export("bkv_version")
+pub fn version() -> std.ffi.CStr { c"0.1.0" }

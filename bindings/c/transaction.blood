@@ -1,0 +1,194 @@
+/// Beginning and ending transactions, and their tables.
+namespace bkv
+
+/// For `bkv_commit`: when it returns, the transaction is on the disk.
+@export("BKV_IMMEDIATE") pub const IMMEDIATE: i32 = 0
+/// The same with one flush instead of two, which takes about half the time if the transaction is small. It
+/// trusts checksums to tell whether all of it got to the disk.
+@export("BKV_SINGLE_FLUSH") pub const SINGLE_FLUSH: i32 = 1
+/// The transaction is visible at once, but a crash undoes it if it comes before the next commit of another
+/// kind, `bkv_sync` or `bkv_close`.
+@export("BKV_DEFERRED") pub const DEFERRED: i32 = 2
+
+/// Begins a read transaction. Until it ends, it sees the newest commit as of now, whatever is committed
+/// meanwhile. This never waits. End it with `bkv_rollback`.
+@export("bkv_begin_read")
+pub fn begin_read(move db: Db, mut tx: Tx) -> i32 {
+    tx = Tx { seat: 0, number: 0 }
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+        try { tx = db_begin_read(db)?; OK } catch { Refused { status } => status, e => status_of(e) }
+    }
+}
+
+priv fn db_begin_read(db: Db) -> Tx needs { std.sys.Clock, std.sys.Fs } fails { Refused, bloodykv.Error } {
+    let d = db_enter(db)?
+    defer db_leave(move d)
+    let tx = d.with { d => try d.db.begin_read() }?
+    let read = Vec.new_linear<bloodykv.ReadTx>()
+    read.push_linear(move tx)
+    tx_seat(OpenTx {
+        number: 0, seats: d.with { d => d.seats.share() }, read, write: Vec.new_linear(), home: .None,
+        tables: [], ranges: [], newest_range: 0,
+    })?
+}
+
+/// Begins the write transaction. There is one at a time. If another one is open, this waits for it to end,
+/// or answers `BKV_WRITER_ACTIVE` if `wait` is false or the same thread began the other one. End it with
+/// `bkv_commit` or `bkv_rollback`.
+@export("bkv_begin_write")
+pub fn begin_write(move db: Db, wait: bool, mut tx: Tx) -> i32 {
+    tx = Tx { seat: 0, number: 0 }
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+        try { tx = db_begin_write(db, wait)?; OK } catch { Refused { status } => status, e => status_of(e) }
+    }
+}
+
+priv fn db_begin_write(db: Db, wait: bool) -> Tx needs { std.sys.Clock, std.sys.Fs } fails { Refused, bloodykv.Error } {
+    let d = db_enter(db)?
+    let tx = {
+        errdefer db_leave(move d)
+        db_check_wait(d)?
+        d.with { d => if wait { try d.db.begin_write() } else { try d.db.try_begin_write() } }?
+    }
+    d.with { d => d.writer.store(std.perf.thread_id(), .Relaxed) }
+    let write = Vec.new_linear<bloodykv.WriteTx>()
+    write.push_linear(move tx)
+    tx_seat(OpenTx {
+        number: 0, seats: d.with { d => d.seats.share() }, read: Vec.new_linear(), write, home: .Some(d),
+        tables: [], ranges: [], newest_range: 0,
+    })?
+}
+
+/// Gives a transaction a number and a place, or ends it if there is none left.
+priv fn tx_seat(move o: OpenTx) -> Tx needs { std.sys.Clock, std.sys.Fs } fails { Refused } {
+    let (free, number) = o.seats.with_mutex { mut s =>
+        s.newest += 1
+        (s.free.pop() ?? 0, s.newest)
+    }
+    o.number = number
+    // A call with the handle of an earlier transaction may be looking into the place, but only for a moment.
+    if free != 0 && (try take_soon(free, SEAT_KEY)) is .Ok(taken) {
+        let (lease, seat) = move taken
+        seat_clear(move seat)
+        std.hot.box_restore(move lease, .Some(o))
+        return Tx { seat: free, number }
+    }
+    match std.hot.try_box_new_shared_with_key(Option.Some(o), SEAT_KEY) {
+        .Ok(seat) => Tx { seat, number }
+        .Err(unseated) => {
+            seat_clear(move unseated)
+            fail Refused { status: TOO_MANY_HANDLES }
+        }
+    }
+}
+
+/// Takes a transaction out of its place for good, and lets the next one have it.
+priv fn tx_unseat(tx: Tx, move lease: std.hot.BoxLease<Option<OpenTx>>, o: OpenTx) {
+    std.hot.box_restore(move lease, .None)
+    o.seats.with_mutex { mut s => s.free.push(tx.seat) }
+}
+
+/// Ends a transaction: commits it as `how` says, or gives it up, which always works.
+priv fn tx_end(move o: OpenTx, how: Option<bloodykv.Durability>) -> Result<u64, bloodykv.Error> needs { std.sys.Fs } {
+    let OpenTx { seats, read, write, home, .. } = move o
+    seats_leave(move seats)
+    read.drain_with { move tx => tx.close() }
+    // Before the next one can begin, and say which thread it belongs to.
+    if home is .Some(d) { d.with { d => d.writer.store(0, .Relaxed) } }
+    let done: Result<u64, bloodykv.Error> = .Ok(0)
+    write.drain_with { move tx =>
+        match how {
+            .Some(durability) => done = try tx.commit_with(durability)
+            .None => tx.rollback()
+        }
+    }
+    if move home is .Some(d) { db_leave(move d) }
+    done
+}
+
+/// Stores all changes of a write transaction, or none. `durability` is `BKV_IMMEDIATE`, `BKV_SINGLE_FLUSH`
+/// or `BKV_DEFERRED`. This ends the transaction, also if it fails, unless the answer is `BKV_READ_ONLY`,
+/// `BKV_INVALID_ARGUMENT` or `BKV_BUSY`.
+@export("bkv_commit")
+pub fn commit(move tx: Tx, durability: i32) -> i32 {
+    provide { std.sys.SystemFs } {
+        try { tx_commit(tx, durability)?; OK } catch { Refused { status } => status, e => status_of(e) }
+    }
+}
+
+priv fn tx_commit(tx: Tx, durability: i32) needs { std.sys.Fs } fails { Refused, bloodykv.Error } {
+    let how: bloodykv.Durability = match durability {
+        IMMEDIATE => .Immediate
+        SINGLE_FLUSH => .SingleFlush
+        DEFERRED => .Deferred
+        _ => fail Refused { status: INVALID_ARGUMENT }
+    }
+    let (lease, o) = tx_take(tx)?
+    if o.write.is_empty() {
+        std.hot.box_restore(move lease, .Some(o))
+        fail Refused { status: READ_ONLY }
+    }
+    tx_unseat(tx, move lease, o)
+    let _ = tx_end(move o, .Some(how))?
+}
+
+/// Ends a transaction without storing anything. This is also how a read transaction ends.
+@export("bkv_rollback")
+pub fn rollback(move tx: Tx) -> i32 {
+    provide { std.sys.SystemFs } {
+        try {
+            let (lease, o) = tx_take(tx)?
+            tx_unseat(tx, move lease, o)
+            let _ = tx_end(move o, .None)
+            OK
+        } catch { Refused { status } => status }
+    }
+}
+
+/// Opens the table called `name`, which is UTF-8. There is nothing to close.
+@export("bkv_open_table")
+pub fn open_table(move tx: Tx, name: std.ffi.CStr, mut table: Table) -> i32 {
+    table = Table { tx: Tx { seat: 0, number: 0 }, index: 0 }
+    try {
+        let text = table_name(name)?
+        with_tx(tx) { mut o =>
+            o.tables.push(if o.write.is_empty() { o.read[0].open_table(text)? } else { o.write[0].open_table(text)? })
+            table = Table { tx, index: o.tables.len() - 1 }
+        }?
+        OK
+    } catch { Refused { status } => status, e => status_of(e) }
+}
+
+/// Creates a table. Its name has 1 to 255 bytes and is UTF-8.
+@export("bkv_create_table")
+pub fn create_table(move tx: Tx, name: std.ffi.CStr, mut table: Table) -> i32 {
+    table = Table { tx: Tx { seat: 0, number: 0 }, index: 0 }
+    provide { std.sys.SystemFs } {
+        try {
+            let text = table_name(name)?
+            with_tx(tx) { mut o =>
+                tx_check_write(o)?
+                o.tables.push(o.write[0].create_table(text)?)
+                table = Table { tx, index: o.tables.len() - 1 }
+            }?
+            OK
+        } catch { Refused { status } => status, e => status_of(e) }
+    }
+}
+
+/// Removes a table with everything in it. Calls with handles to it answer `BKV_INVALID_HANDLE` from then on.
+@export("bkv_drop_table")
+pub fn drop_table(move tx: Tx, name: std.ffi.CStr) -> i32 {
+    try {
+        let text = table_name(name)?
+        with_tx(tx) { mut o =>
+            tx_check_write(o)?
+            o.write[0].drop_table(text)?
+        }?
+        OK
+    } catch { Refused { status } => status, e => status_of(e) }
+}
+
+priv fn table_name(name: std.ffi.CStr) -> str fails { Refused } {
+    try { name.to_str()? } catch { _ => fail Refused { status: INVALID_TABLE_NAME } }
+}

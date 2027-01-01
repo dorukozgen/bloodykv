@@ -1,0 +1,155 @@
+/// The handles C has, and what stands behind them.
+///
+/// Nothing keeps a C program from using a handle after closing it, or one of another kind. So a handle is
+/// no address but a number that `std.hot` makes up, and that leads to a value for as long as the value is
+/// there. A call takes that value out and puts it back when it ends. Another call with the same handle
+/// finds its place empty meanwhile.
+///
+/// `std.hot` never makes up a number twice, and runs out of them after 68 thousand million. That is no
+/// limit for opening databases, but it would be one for transactions: a busy server could reach it within
+/// days. So the places of a database's transactions are used again, and the handle of a transaction has the
+/// number of the transaction next to that of its place.
+namespace bkv
+
+/// An open database. Every thread may use it, and several may at a time.
+@repr(C) @derive(Copy)
+pub struct Db { pub id: u64 }
+
+/// A transaction. Every thread may use it, but only one at a time.
+@repr(C) @derive(Copy)
+pub struct Tx { pub seat: u64, pub number: u64 }
+
+/// A table in the transaction that opened it. It ends with that transaction.
+@repr(C) @derive(Copy)
+pub struct Table { pub tx: Tx, pub index: u64 }
+
+/// The entries between two keys that have not been visited yet. It ends with its transaction.
+@repr(C) @derive(Copy)
+pub struct Range { pub tx: Tx, pub number: u64 }
+
+/// What the handle of a database leads to. Its write transaction has a share of it, and so has every call
+/// that is using it just now.
+priv struct OpenDb {
+    db: bloodykv.Database
+    /// The thread that began the write transaction that is open, or 0.
+    writer: Atomic<u64>
+    seats: Shared<std.sync.Mutex<Seats>>
+}
+
+/// The places for transactions. A read transaction may outlive the handle of its database, so they are
+/// there until both are gone.
+priv struct Seats {
+    free: Vec<u64>
+    /// The number of the newest transaction.
+    newest: u64
+}
+
+/// A transaction in its place.
+priv struct OpenTx {
+    number: u64
+    seats: Shared<std.sync.Mutex<Seats>>
+    /// The transaction is in one of these two. They are lists because what is in a list can be changed
+    /// where it is, unlike what is in an `Option` or an `enum`.
+    read: Vec<bloodykv.ReadTx>
+    write: Vec<bloodykv.WriteTx>
+    /// The database of a write transaction, which cannot be closed before that ends. A read transaction
+    /// goes on without.
+    home: Option<Shared<OpenDb>>
+    tables: Vec<bloodykv.Table>
+    /// In the order of their numbers.
+    ranges: Vec<OpenRange>
+    newest_range: u64
+}
+
+priv const DB_KEY: std.hot.BoxKey<Shared<OpenDb>> = std.hot.box_key<Shared<OpenDb>>()
+priv const SEAT_KEY: std.hot.BoxKey<Option<OpenTx>> = std.hot.box_key<Option<OpenTx>>()
+
+/// How often to try again for what other calls only take out for some nanoseconds, or for as long as the
+/// system stops their thread in just that moment; and how often without a pause. All tries together take
+/// a second or two.
+priv const TRIES: u64 = 20_000
+priv const EAGER_TRIES: u64 = 100
+
+/// Takes out what a number leads to, even if that takes a moment.
+priv fn take_soon<T: std.Storable + ?Discard>(id: u64, key: std.hot.BoxKey<T>) -> (std.hot.BoxLease<T>, T) needs { std.sys.Clock } fails { Refused } {
+    for n in 0..TRIES {
+        match std.hot.try_box_lease<T>(id, key) {
+            .Claimed(taken) => return taken
+            .Invalid => fail Refused { status: INVALID_HANDLE }
+            .Busy => if n >= EAGER_TRIES { std.sys.Clock.sleep(std.time.nanos(50_000)) }
+        }
+    }
+    fail Refused { status: BUSY }
+}
+
+/// A share of a database, which others can use meanwhile. Give it back with [[db_leave]].
+priv fn db_enter(db: Db) -> Shared<OpenDb> needs { std.sys.Clock } fails { Refused } {
+    let (lease, d) = take_soon(db.id, DB_KEY)?
+    let share = d.share()
+    std.hot.box_restore(move lease, move d)
+    share
+}
+
+/// Gives back a share. The last one is always that of the handle, unless the database never got a handle:
+/// then nothing was done with it, and nothing can be lost.
+priv fn db_leave(move d: Shared<OpenDb>) needs { std.sys.Fs } {
+    d.release_with { move last => let _ = try db_end(move last) }
+}
+
+priv fn db_end(move d: OpenDb) needs { std.sys.Fs } fails { bloodykv.Error } {
+    let OpenDb { db, seats, .. } = move d
+    seats_leave(move seats)
+    bloodykv.Database.close(move db)?
+}
+
+/// Refuses to wait for a write transaction that only this thread could end.
+priv fn db_check_wait(d: Shared<OpenDb>) fails { Refused } {
+    if d.with({ d => d.writer.load(.Relaxed) }) == std.perf.thread_id() { fail Refused { status: WRITER_ACTIVE } }
+}
+
+/// Gives back a share of the places. Once there is none left, no transaction is in any of them.
+priv fn seats_leave(move seats: Shared<std.sync.Mutex<Seats>>) needs { std.sys.Fs } {
+    seats.release_mutex_with { move s =>
+        for id in s.free { if move std.hot.try_box_into_inner<Option<OpenTx>>(id) is .Some(seat) { seat_clear(move seat) } }
+    }
+}
+
+/// Ends the transaction in a place, if there is one.
+priv fn seat_clear(move seat: Option<OpenTx>) needs { std.sys.Fs } {
+    if move seat is .Some(o) { let _ = tx_end(move o, .None) }
+}
+
+/// Runs `body` on a transaction, which is in nobody else's hands meanwhile.
+@inline
+priv fn with_tx(tx: Tx, body: (mut OpenTx) -> () fails E) fails { Refused, E } {
+    let (lease, o) = tx_take(tx)?
+    defer std.hot.box_restore(move lease, .Some(o))
+    body(mut o)?
+}
+
+/// Takes a transaction out of its place.
+priv fn tx_take(tx: Tx) -> (std.hot.BoxLease<Option<OpenTx>>, OpenTx) fails { Refused } {
+    match std.hot.try_box_lease<Option<OpenTx>>(tx.seat, SEAT_KEY) {
+        .Claimed(taken) => {
+            let (lease, seat) = move taken
+            match move seat {
+                .Some(o) if o.number == tx.number => (lease, o)
+                another => {
+                    std.hot.box_restore(move lease, move another)
+                    fail Refused { status: INVALID_HANDLE }
+                }
+            }
+        }
+        .Invalid => fail Refused { status: INVALID_HANDLE }
+        .Busy => fail Refused { status: BUSY }
+    }
+}
+
+priv fn tx_check_write(o: OpenTx) fails { Refused } {
+    if o.write.is_empty() { fail Refused { status: READ_ONLY } }
+}
+
+priv fn tx_table(o: OpenTx, t: Table) -> bloodykv.Table fails { Refused } {
+    if t.index >= o.tables.len() { fail Refused { status: INVALID_HANDLE } }
+    o.tables[t.index]
+}
