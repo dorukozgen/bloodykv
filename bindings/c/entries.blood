@@ -6,23 +6,25 @@ namespace bkv
 @export("bkv_get")
 pub fn get(move table: Table, key: [u8], mut buffer: [u8], mut value_len: u64) -> i32 {
     value_len = 0
-    try {
-        with_tx(table.tx) { mut o =>
-            let t = tx_table(o, table)?
-            let found = if o.write.is_empty() { o.read[0].get(t, key)? } else { o.write[0].get(t, key)? }
-            let .Some(value) = found else { fail Refused { status: NOT_FOUND } }
-            value_len = value.len()
-            if value.len() > buffer.len() { fail Refused { status: BUFFER_TOO_SMALL } }
-            let _ = std.slice.copy_bytes(mut buffer, value)
-        }?
-        OK
-    } catch { Refused { status } => status, e => status_of(e) }
+    provide { System } {
+        try {
+            with_tx(table.tx) { mut o =>
+                let t = tx_table(o, table)?
+                let found = if o.write.is_empty() { o.read[0].get(t, key)? } else { o.write[0].get(t, key)? }
+                let .Some(value) = found else { fail Refused { status: NOT_FOUND } }
+                value_len = value.len()
+                if value.len() > buffer.len() { fail Refused { status: BUFFER_TOO_SMALL } }
+                let _ = std.slice.copy_bytes(mut buffer, value)
+            }?
+            OK
+        } catch { Refused { status } => status, e => status_of(e) }
+    }
 }
 
 /// Sets `key` to `value`, and replaces the value it had. Keys and values are any bytes, and may be empty.
 @export("bkv_insert")
 pub fn insert(move table: Table, key: [u8], value: [u8]) -> i32 {
-    provide { std.sys.SystemFs } {
+    provide { System } {
         try {
             with_tx(table.tx) { mut o =>
                 tx_check_write(o)?
@@ -36,7 +38,7 @@ pub fn insert(move table: Table, key: [u8], value: [u8]) -> i32 {
 /// Removes `key` and its value. Answers `BKV_NOT_FOUND` if it is not there.
 @export("bkv_remove")
 pub fn remove(move table: Table, key: [u8]) -> i32 {
-    provide { std.sys.SystemFs } {
+    provide { System } {
         try {
             with_tx(table.tx) { mut o =>
                 tx_check_write(o)?
@@ -50,11 +52,13 @@ pub fn remove(move table: Table, key: [u8]) -> i32 {
 /// Removes every entry of a table, which is much faster than removing them one by one.
 @export("bkv_clear")
 pub fn clear(move table: Table) -> i32 {
-    try {
-        with_tx(table.tx) { mut o =>
-            tx_check_write(o)?
-            o.write[0].clear_table(tx_table(o, table)?)?
-        }?
-        OK
-    } catch { Refused { status } => status, e => status_of(e) }
+    provide { System } {
+        try {
+            with_tx(table.tx) { mut o =>
+                tx_check_write(o)?
+                o.write[0].clear_table(tx_table(o, table)?)?
+            }?
+            OK
+        } catch { Refused { status } => status, e => status_of(e) }
+    }
 }

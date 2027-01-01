@@ -101,13 +101,14 @@ _Static_assert(_Alignof(bkv_Options) == 8, "bkv_Options alignment mismatch");
 extern int32_t bkv_open(const char *path, bkv_Options options, bkv_Db *db);
 
 /* Makes deferred commits durable. If a write transaction is open, this waits for it to end, or answers
-   `BKV_WRITER_ACTIVE` if the same thread began it. */
+   `BKV_WRITER_ACTIVE` if the same thread used it last, and would wait for itself. */
 extern int32_t bkv_sync(bkv_Db db);
 
 /* Makes deferred commits durable and closes the database. It does not wait for others: it answers
    `BKV_WRITER_ACTIVE` while a write transaction is open, and `BKV_BUSY` while another thread is in a call
    with the same handle, and the database stays open. In all other cases the handle is closed, also if the
-   call fails. Read transactions may go on. The file stays open and locked until the last of them ends. */
+   call fails. Deferred commits may be lost then, so call `bkv_sync` first if you want to be able to try
+   again. Read transactions may go on. The file stays open and locked until the last of them ends. */
 extern int32_t bkv_close(bkv_Db db);
 
 /* ---- Transactions and tables ---- */
@@ -128,8 +129,8 @@ extern int32_t bkv_close(bkv_Db db);
 extern int32_t bkv_begin_read(bkv_Db db, bkv_Tx *tx);
 
 /* Begins the write transaction. There is one at a time. If another one is open, this waits for it to end,
-   or answers `BKV_WRITER_ACTIVE` if `wait` is false or the same thread began the other one. End it with
-   `bkv_commit` or `bkv_rollback`. */
+   or answers `BKV_WRITER_ACTIVE` if `wait` is false, or if the same thread used the other one last, and
+   would wait for itself. End it with `bkv_commit` or `bkv_rollback`. */
 extern int32_t bkv_begin_write(bkv_Db db, bool wait, bkv_Tx *tx);
 
 /* Stores all changes of a write transaction, or none. `durability` is `BKV_IMMEDIATE`, `BKV_SINGLE_FLUSH`
@@ -137,10 +138,12 @@ extern int32_t bkv_begin_write(bkv_Db db, bool wait, bkv_Tx *tx);
    `BKV_INVALID_ARGUMENT` or `BKV_BUSY`. */
 extern int32_t bkv_commit(bkv_Tx tx, int32_t durability);
 
-/* Ends a transaction without storing anything. This is also how a read transaction ends. */
+/* Ends a transaction without storing anything. This is also how a read transaction ends. It always works,
+   unless another thread is using the transaction: then the answer is `BKV_BUSY`. */
 extern int32_t bkv_rollback(bkv_Tx tx);
 
-/* Opens the table called `name`, which is UTF-8. There is nothing to close. */
+/* Opens the table called `name`, which is UTF-8. Once for each transaction is enough, and there is nothing
+   to close. */
 extern int32_t bkv_open_table(bkv_Tx tx, const char *name, bkv_Table *table);
 
 /* Creates a table. Its name has 1 to 255 bytes and is UTF-8. */
@@ -177,8 +180,8 @@ extern int32_t bkv_clear(bkv_Table table);
 /* The entry with this key does not belong to the range. */
 #define BKV_EXCLUDED 2
 
-/* The entries from one key to another. The kind of each is `BKV_INCLUDED`, `BKV_EXCLUDED` or
-   `BKV_UNBOUNDED`, and with the last of them the key does not matter. */
+/* The entries from one key to another. The kind of each is `BKV_INCLUDED` or `BKV_EXCLUDED`, or
+   `BKV_UNBOUNDED` where there is no key: pass NULL and 0 for it. */
 extern int32_t bkv_range(bkv_Table table, int32_t from_kind, const uint8_t *from_ptr, size_t from_len,
                          int32_t to_kind, const uint8_t *to_ptr, size_t to_len, bkv_Range *range);
 
@@ -204,9 +207,9 @@ extern int32_t bkv_close_range(bkv_Range range);
 
 /* ---- What the functions answer ---- */
 
-/* The call broke off. Most often a pointer was NULL, or two buffers overlapped, where that is not allowed:
-   then nothing was done. Otherwise memory ran out, or the library has a bug. `bkv_last_trap_msg` says
-   more, but only until the next call. */
+/* The call broke off. Most often a pointer was NULL or two buffers overlapped where that is not allowed,
+   or a bool was neither 0 nor 1: then nothing was done. Otherwise memory ran out, or the library has a
+   bug. `bkv_last_trap_msg` says more, but only until the next call. */
 #define BKV_TRAPPED 0
 
 /* Done. This is not 0, because 0 is what a call that broke off answers. */
@@ -230,7 +233,8 @@ extern int32_t bkv_close_range(bkv_Range range);
 /* A number has no meaning here, or a path is not UTF-8. */
 #define BKV_INVALID_ARGUMENT 7
 
-/* There is no room for another handle: 65,535 databases and transactions can be open at a time. */
+/* There is no room for another handle. Up to 65,535 databases and transactions can be open at a time,
+   if there is memory for them. */
 #define BKV_TOO_MANY_HANDLES 8
 
 /* A write transaction is open, and the call may not wait for it or would wait forever. */
@@ -269,7 +273,8 @@ extern int32_t bkv_close_range(bkv_Range range);
 /* The file is damaged. A transaction that was changing something can only be rolled back. */
 #define BKV_CORRUPT 20
 
-/* The disk or the quota is full. The transaction is rolled back, and the database goes on. */
+/* The disk or the quota is full. The database goes on, but not the transaction: if it was not being
+   committed, it can only be rolled back. */
 #define BKV_DISK_FULL 21
 
 /* The disk did not take what was written. The transaction is rolled back, and the database only
@@ -281,7 +286,7 @@ extern int32_t bkv_close_range(bkv_Range range);
 #define BKV_COMMIT_UNKNOWN 23
 
 /* The database only reads since an earlier failure. Close it and open it again. When closing answers
-   this, deferred commits are lost. */
+   this, deferred commits may be lost. */
 #define BKV_POISONED 24
 
 /* The operating system or the file system lacks something that the library needs. */

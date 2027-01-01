@@ -41,9 +41,10 @@ is set while it is built.
    does this. */
 static void need(const char *what, int32_t status) {
     if (status == BKV_OK) return;
-    /* This comes first, because every other call replaces it. */
-    const char *why = status == BKV_TRAPPED ? bkv_last_trap_msg() : status < 0 ? strerror(-status) : "";
-    fprintf(stderr, "%s: %s %s\n", what, bkv_message(status), why);
+    /* This comes first and alone, because every other call replaces it, and bkv_message is one. */
+    if (status == BKV_TRAPPED) fprintf(stderr, "%s\n", bkv_last_trap_msg());
+    fprintf(stderr, "%s: %s\n", what, bkv_message(status));
+    if (status < 0) fprintf(stderr, "%s\n", strerror(-status));
     exit(1);
 }
 
@@ -128,16 +129,21 @@ So databases and transactions have to be ended, each of them once, and the rest 
 
 - **Handles are numbers, not addresses.** They can be copied, and every copy is the same handle. A handle that
   has ended, or one of another kind, does no harm: the call answers `BKV_INVALID_HANDLE`. It never leads to
-  something that was opened later. All zeros is no handle.
-- **A transaction ends with `bkv_commit`, even if that fails.** `bkv_rollback` ends it without storing anything,
-  which is also how a read transaction ends.
+  something that was opened later. All zeros is no handle. So ending a transaction once more, to be sure, is fine.
+- **A transaction ends with `bkv_commit`, even if that fails.** Only `BKV_BUSY`, `BKV_READ_ONLY` and
+  `BKV_INVALID_ARGUMENT` mean that nothing was done and it goes on. `bkv_rollback` ends it without storing
+  anything, which is also how a read transaction ends. It answers `BKV_BUSY` as well if another thread is in a call
+  with the transaction, and then has to be called again.
 - **A database does not close while a write transaction is open.** `bkv_close` then answers `BKV_WRITER_ACTIVE`,
   and does nothing. Read transactions do not stop it, and may go on. But the file stays open and locked until the
   last of them ends, and cannot be opened again before that.
+- **If `bkv_close` fails for another reason, the database is closed nevertheless**, and deferred commits may be
+  lost. A program that makes any should call `bkv_sync` first, which can be tried again.
 - **Everything you pass in stays yours.** The library copies what it needs of paths, names, keys and values before
   a call returns, and keeps no pointers.
-- **Everything that comes out is a copy**, in your own buffers. Only the texts of `bkv_message` and `bkv_version`
-  belong to the library. They are always there and must not be freed.
+- **Everything that comes out is a copy**, in your own buffers. Only texts belong to the library, and must not be
+  freed. Those of `bkv_message` and `bkv_version` are always there, and that of `bkv_last_trap_msg` until the next
+  call in the same thread.
 
 ## Buffers
 
@@ -154,8 +160,9 @@ Buffers and variables for results must not overlap each other, nor what is passe
 
 ## What the functions answer
 
-**Compare with `BKV_OK`, which is 1.** Every function answers a status, and 0 is `BKV_TRAPPED`: the call broke off
-before it could say anything. So neither `if (status)` nor `if (!status)` tells success from failure.
+**Compare with `BKV_OK`, which is 1.** Every function that can fail answers a status, and 0 is `BKV_TRAPPED`: the
+call broke off before it could say anything. So neither `if (status)` nor `if (!status)` tells success from
+failure.
 
 `bkv_message` has a text for each status. Negative ones are error numbers of the operating system: -13 is
 `EACCES`, and `strerror(-status)` explains it. What matters is how to go on:
@@ -165,17 +172,26 @@ before it could say anything. So neither `if (status)` nor `if (!status)` tells 
 | `BKV_NOT_FOUND`, `BKV_BUFFER_TOO_SMALL`, a mistake such as `BKV_KEY_TOO_LARGE` | goes on | as before |
 | `BKV_BUSY` | goes on, and nothing was done | as before |
 | `BKV_CORRUPT` while reading | goes on, and other tables may be fine | as before |
-| `BKV_CORRUPT`, `BKV_DISK_FULL` or a negative status, while changing something | can only be rolled back | as before |
+| `BKV_CORRUPT`, `BKV_DISK_FULL`, `BKV_UNSUPPORTED` or a negative status, while changing something | can only be ended: every other call gives the same answer | as before |
 | the same from `bkv_commit` | rolled back | as before |
 | `BKV_SYNC_FAILED` | rolled back | only reads, until it is closed and opened again |
 | `BKV_COMMIT_UNKNOWN` | stored or not: opening the database again tells | only reads, until then |
-| `BKV_POISONED` | could not begin | only reads, since one of the last two |
+| `BKV_POISONED` | could not begin | only reads, since an earlier failure such as the last two |
 
-`BKV_TRAPPED` has one of two reasons. Most often a pointer was NULL or two buffers overlapped. Such a call has
-not even begun, and everything goes on. Otherwise memory ran out, or the library has a bug. Then whatever the
-call was using stays in use. Calls with that transaction answer `BKV_BUSY` from then on. If it is the write
-transaction, its database can neither be written to nor closed any more, and a thread that waits for it waits
-forever. End the program. The file is as safe as after any other crash.
+If `bkv_sync` or `bkv_close` gives one of the last three answers, it is about the deferred commits. They are lost
+after `BKV_SYNC_FAILED`, and may be lost after the other two.
+
+`BKV_TRAPPED` has one of two reasons. Most often a pointer was NULL or two buffers overlapped, or a `bool` was
+neither 0 nor 1, as in a `bkv_Options` that was never set. Such a call has not even begun, and everything goes on.
+Otherwise memory ran out, or the library has a bug. Then whatever the call was using stays in use:
+
+- Calls with that transaction answer `BKV_BUSY` from then on, and the file stays open and locked until the program
+  ends.
+- If it is the write transaction, nobody can write to the database any more, and a thread that waits for the
+  transaction waits forever.
+- If it was being committed, it may be stored or not. Opening the database again tells.
+
+So end the program. The file is as safe as after any other crash.
 
 `bkv_last_trap_msg` says what happened, and `bkv_last_trap_code` is not 0 even where there is no text. Ask them
 right after the call, and in the same thread: every other call replaces the answer, `bkv_message` included.
@@ -188,11 +204,12 @@ right after the call, and in the same thread: every other call replaces the answ
   begin a transaction each.
 - **There is one write transaction at a time.** `bkv_begin_write` waits for the one that is open, or answers
   `BKV_WRITER_ACTIVE` if `wait` is false. `bkv_sync` waits as well. Nothing else does.
-- **A thread does not wait for itself.** If it began the open write transaction, both answer `BKV_WRITER_ACTIVE`
-  at once. They cannot tell when a transaction was handed on: a thread that got one from another thread has to
-  end it before it begins the next, or it waits forever.
+- **A thread does not wait for itself.** If it was the last one to use the open write transaction, both answer
+  `BKV_WRITER_ACTIVE` at once. So a transaction can be handed to another thread, and belongs to that one as soon
+  as it is used there. Before that, the thread it was handed to would wait for it forever.
 - **Nothing has to be set up for a thread.** The library keeps a little memory for each one that calls it, and
   frees it when the thread ends, or with `bkv_thread_leave`. A stack of 256 KiB is enough.
+- **Do not cancel a thread** with `pthread_cancel` while it may be in a call. That is like a call that breaks off.
 
 ## Good to know
 
@@ -200,9 +217,9 @@ right after the call, and in the same thread: every other call replaces the answ
   to the child, so it does not keep the two apart, and they would destroy the database. Open it in the child
   instead, once the parent has closed it.
 - **Reading is slower than in Blood**, because handles are checked and results are copied. With a million small
-  entries in memory, `bkv_get` took a quarter longer than the engine's own lookup. A step of a range took about
-  seven times as long, because it looks for its place again each time.
-- **Long transactions with many ranges** should close them with `bkv_close_range`. They take memory until the
-  transaction ends.
+  entries in memory, `bkv_get` took up to half as long again as the engine's own lookup. A step of a range took
+  about seven times as long, because it looks for its place again each time.
+- **Long transactions** should close their ranges with `bkv_close_range`, and open each table only once. Both take
+  memory until the transaction ends.
 - **What is missing here**: savepoints, statistics, verification and compact copies. The command-line tool has the
   last three: see the [README](../README.md#looking-into-a-file).

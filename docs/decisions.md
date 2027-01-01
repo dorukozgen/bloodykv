@@ -228,5 +228,5 @@ copied into their buffers. Every function answers a status, and the one for succ
 **Why.** The engine hands out slices of the file because the compiler sees to it that nobody keeps them too long.
 In C nobody does, and the price of a mistake would be a value that silently turns into another one. A copy stays
 what it is, and a number that leads nowhere is noticed. What remains to the program is to give the right sizes
-for its own buffers. This costs time, a quarter more for a lookup and more than that for a scan
+for its own buffers. This costs time, up to half as much again for a lookup and far more for a scan
 ([c.md](c.md#good-to-know)). But integrity comes first here, and the interface needs no unsafe code this way.

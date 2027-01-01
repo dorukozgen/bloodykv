@@ -26,7 +26,7 @@ priv fn options_of(o: Options) -> bloodykv.Options {
 @export("bkv_open")
 pub fn open(path: std.ffi.CStr, move options: Options, mut db: Db) -> i32 {
     db = Db { id: 0 }
-    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+    provide { System } {
         try { db = db_open(path, options)?; OK } catch { Refused { status } => status, e => status_of(e) }
     }
 }
@@ -45,10 +45,10 @@ priv fn db_open(path: std.ffi.CStr, options: Options) -> Db needs { std.sys.Cloc
 }
 
 /// Makes deferred commits durable. If a write transaction is open, this waits for it to end, or answers
-/// `BKV_WRITER_ACTIVE` if the same thread began it.
+/// `BKV_WRITER_ACTIVE` if the same thread used it last, and would wait for itself.
 @export("bkv_sync")
 pub fn sync(move db: Db) -> i32 {
-    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+    provide { System } {
         try { db_sync(db)?; OK } catch { Refused { status } => status, e => status_of(e) }
     }
 }
@@ -63,16 +63,17 @@ priv fn db_sync(db: Db) needs { std.sys.Clock, std.sys.Fs } fails { Refused, blo
 /// Makes deferred commits durable and closes the database. It does not wait for others: it answers
 /// `BKV_WRITER_ACTIVE` while a write transaction is open, and `BKV_BUSY` while another thread is in a call
 /// with the same handle, and the database stays open. In all other cases the handle is closed, also if the
-/// call fails. Read transactions may go on. The file stays open and locked until the last of them ends.
+/// call fails. Deferred commits may be lost then, so call `bkv_sync` first if you want to be able to try
+/// again. Read transactions may go on. The file stays open and locked until the last of them ends.
 @export("bkv_close")
 pub fn close(move db: Db) -> i32 {
-    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+    provide { System } {
         try { db_close(db)?; OK } catch { Refused { status } => status, e => status_of(e) }
     }
 }
 
 priv fn db_close(db: Db) needs { std.sys.Clock, std.sys.Fs } fails { Refused, bloodykv.Error } {
-    let (lease, d) = take_soon(db.id, DB_KEY)?
+    let (lease, d) = take(db.id, DB_KEY)?
     match move d.try_unwrap() {
         .Ok(last) => {
             std.hot.box_retire(move lease)

@@ -4,9 +4,9 @@
 /// `tools/header.py` puts them.
 namespace bkv
 
-/// The call broke off. Most often a pointer was NULL, or two buffers overlapped, where that is not allowed:
-/// then nothing was done. Otherwise memory ran out, or the library has a bug. `bkv_last_trap_msg` says
-/// more, but only until the next call.
+/// The call broke off. Most often a pointer was NULL or two buffers overlapped where that is not allowed,
+/// or a bool was neither 0 nor 1: then nothing was done. Otherwise memory ran out, or the library has a
+/// bug. `bkv_last_trap_msg` says more, but only until the next call.
 @export("BKV_TRAPPED") pub const TRAPPED: i32 = 0
 /// Done. This is not 0, because 0 is what a call that broke off answers.
 @export("BKV_OK") pub const OK: i32 = 1
@@ -22,7 +22,8 @@ namespace bkv
 @export("BKV_READ_ONLY") pub const READ_ONLY: i32 = 6
 /// A number has no meaning here, or a path is not UTF-8.
 @export("BKV_INVALID_ARGUMENT") pub const INVALID_ARGUMENT: i32 = 7
-/// There is no room for another handle: 65,535 databases and transactions can be open at a time.
+/// There is no room for another handle. Up to 65,535 databases and transactions can be open at a time,
+/// if there is memory for them.
 @export("BKV_TOO_MANY_HANDLES") pub const TOO_MANY_HANDLES: i32 = 8
 /// A write transaction is open, and the call may not wait for it or would wait forever.
 @export("BKV_WRITER_ACTIVE") pub const WRITER_ACTIVE: i32 = 9
@@ -48,7 +49,8 @@ namespace bkv
 @export("BKV_VALUE_TOO_LARGE") pub const VALUE_TOO_LARGE: i32 = 19
 /// The file is damaged. A transaction that was changing something can only be rolled back.
 @export("BKV_CORRUPT") pub const CORRUPT: i32 = 20
-/// The disk or the quota is full. The transaction is rolled back, and the database goes on.
+/// The disk or the quota is full. The database goes on, but not the transaction: if it was not being
+/// committed, it can only be rolled back.
 @export("BKV_DISK_FULL") pub const DISK_FULL: i32 = 21
 /// The disk did not take what was written. The transaction is rolled back, and the database only
 /// reads until it is closed and opened again.
@@ -57,7 +59,7 @@ namespace bkv
 /// then is stored.
 @export("BKV_COMMIT_UNKNOWN") pub const COMMIT_UNKNOWN: i32 = 23
 /// The database only reads since an earlier failure. Close it and open it again. When closing answers
-/// this, deferred commits are lost.
+/// this, deferred commits may be lost.
 @export("BKV_POISONED") pub const POISONED: i32 = 24
 /// The operating system or the file system lacks something that the library needs.
 @export("BKV_UNSUPPORTED") pub const UNSUPPORTED: i32 = 25
