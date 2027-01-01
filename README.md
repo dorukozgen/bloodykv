@@ -16,7 +16,9 @@
 <p align="center">
     <a href="https://github.com/dorukozgen/bloodykv/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/dorukozgen/bloodykv/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
     &nbsp;
-    <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.30-dc1f3a?style=flat-square" alt="Blood 0.0.30"></a>
+    <a href="https://github.com/dorukozgen/bloodykv/releases"><img src="https://img.shields.io/github/v/release/dorukozgen/bloodykv?include_prereleases&style=flat-square&label=release&color=dc1f3a" alt="Release"></a>
+    &nbsp;
+    <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.30-444?style=flat-square" alt="Blood 0.0.30"></a>
     &nbsp;
     <a href="ROADMAP.md"><img src="https://img.shields.io/badge/status-pre--alpha-orange?style=flat-square" alt="Status: pre-alpha"></a>
     &nbsp;
@@ -88,10 +90,10 @@ The [benchmark documentation](benchmarks/README.md) has all results, says how th
 
 ## Quick Start
 
-Add the package to yours. There are no releases yet, so pin a commit:
+Add the package to yours:
 
 ```sh
-blood pkg add github:dorukozgen/bloodykv@COMMIT --caps Fs
+blood pkg add github:dorukozgen/bloodykv@v0.1.0 --caps Fs
 ```
 
 ### Basic Usage
