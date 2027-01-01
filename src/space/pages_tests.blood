@@ -1,0 +1,72 @@
+namespace bloodykv
+
+test "runs normalize, join neighbours and refuse overlap" {
+    let v: Vec<Run> = [Run { start: 9, len: 1 }, Run { start: 2, len: 3 }, Run { start: 5, len: 2 }]
+    assert runs_normalize(mut v) && v == [Run { start: 2, len: 5 }, Run { start: 9, len: 1 }]
+    assert runs_pages(v) == 6
+    let bad: Vec<Run> = [Run { start: 2, len: 3 }, Run { start: 4, len: 1 }]
+    assert !runs_normalize(mut bad)
+    let none: Vec<Run> = []
+    assert runs_normalize(mut none) && none.is_empty()
+}
+
+test "subtracting runs keeps what is left and refuses what was never there" {
+    let from: Vec<Run> = [Run { start: 10, len: 10 }, Run { start: 30, len: 2 }]
+    let left = runs_subtract(from, [Run { start: 10, len: 2 }, Run { start: 15, len: 1 }, Run { start: 30, len: 2 }])
+    assert left == .Some([Run { start: 12, len: 3 }, Run { start: 16, len: 4 }])
+    assert runs_subtract(from, [Run { start: 19, len: 2 }]) == .None
+    assert runs_subtract(from, [Run { start: 25, len: 1 }]) == .None
+    assert runs_subtract(from, []) == .Some(from.clone())
+}
+
+test "a page set notices double adds and double removes" {
+    let s = pageset_new()
+    assert pageset_add(mut s, Run { start: 60, len: 140 })
+    assert !pageset_add(mut s, Run { start: 199, len: 2 }) && s.count == 140
+    assert pageset_remove(mut s, Run { start: 64, len: 64 }) && s.count == 76
+    assert !pageset_remove(mut s, Run { start: 60, len: 5 }) && s.count == 76
+    assert !pageset_remove(mut s, Run { start: 5000, len: 1 })
+    assert pageset_runs(s) == [Run { start: 60, len: 4 }, Run { start: 128, len: 72 }]
+    assert pageset_find_run(mut s, 5) == .Some(128) && pageset_find_run(mut s, 73) == .None
+    assert pageset_pop_low(mut s) == .Some(60)
+}
+
+test "a page set agrees with a plain list of flags" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let n: u64 = 700
+    let s = pageset_new()
+    let model: Vec<bool> = Vec.filled(n, false)
+    for _ in 0u64..1500 {
+        let start = rng.below(n)
+        let len = 1 + rng.below(std.num.min(90, n - start))
+        let run = Run { start, len }
+        match rng.below(4) {
+            0 | 1 => {
+                let free = model.view_of()[start..start + len].all { b => !b }
+                assert pageset_add(mut s, run) == free
+                if free { for i in start..start + len { model[i] = true } }
+            }
+            2 => {
+                let held = model.view_of()[start..start + len].all { b => b }
+                assert pageset_remove(mut s, run) == held
+                if held { for i in start..start + len { model[i] = false } }
+            }
+            _ => {
+                let want = model.view_of().find_index { b => b }
+                assert pageset_pop_low(mut s) == want
+                if want is .Some(i) { model[i] = false }
+            }
+        }
+        let want_len = 1 + rng.below(40)
+        let found: Option<u64> = .None
+        let streak: u64 = 0
+        for i in 0..n {
+            streak = if model[i] { streak + 1 } else { 0 }
+            if streak == want_len { found = .Some(i + 1 - want_len); break }
+        }
+        assert pageset_find_run(mut s, want_len) == found
+    }
+    let total: u64 = 0
+    for i in 0..n { if model[i] { total += 1 }; assert pageset_has(s, i) == model[i] }
+    assert s.count == total && runs_pages(pageset_runs(s)) == total
+}

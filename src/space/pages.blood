@@ -1,0 +1,193 @@
+/// Sets of page numbers: runs for lists that travel, a bitmap for the free pages in memory.
+namespace bloodykv
+
+/// The pages `start..start + len`.
+@derive(Copy, Eq, Show)
+priv struct Run { start: u64, len: u64 }
+
+/// Adds pages to a list of runs, growing the last run when they follow it. Runs before `floor`
+/// are left alone, so that a list can be cut back to a length it had before.
+@inline
+priv fn runs_push_from(mut runs: Vec<Run>, floor: u64, start: u64, len: u64) {
+    let n = runs.len()
+    if n > floor && runs[n - 1].start + runs[n - 1].len == start {
+        runs[n - 1].len += len
+    } else {
+        runs.push(Run { start, len })
+    }
+}
+
+@inline
+priv fn runs_push(mut runs: Vec<Run>, start: u64, len: u64) { runs_push_from(mut runs, 0, start, len) }
+
+priv fn runs_pages(runs: [Run]) -> u64 {
+    let n: u64 = 0
+    for r in runs { n += r.len }
+    n
+}
+
+/// Sorts `runs` and joins neighbours. Answers false when two of them overlap.
+priv fn runs_normalize(mut runs: Vec<Run>) -> bool {
+    runs.sort_by { a, b => a.start.cmp(b.start) }
+    let out: u64 = 0
+    for i in 1..runs.len() {
+        let next = runs[i]
+        let end = runs[out].start + runs[out].len
+        if next.start < end { return false }
+        if next.start == end {
+            runs[out].len += next.len
+        } else {
+            out += 1
+            runs[out] = next
+        }
+    }
+    if runs.len() > 0 { runs.truncate(out + 1) }
+    true
+}
+
+/// `from` without `minus`. Both must be normalized, and `minus` must lie within `from`:
+/// otherwise this answers `.None`.
+priv fn runs_subtract(from: [Run], minus: [Run]) -> Option<Vec<Run>> {
+    let out: Vec<Run> = []
+    let m: u64 = 0
+    for r in from {
+        let at = r.start
+        let end = r.start + r.len
+        while m < minus.len() && minus[m].start < end {
+            let cut = minus[m]
+            if cut.start < at || cut.start + cut.len > end { return .None }
+            if cut.start > at { out.push(Run { start: at, len: cut.start - at }) }
+            at = cut.start + cut.len
+            m += 1
+        }
+        if at < end { out.push(Run { start: at, len: end - at }) }
+    }
+    if m < minus.len() { return .None }
+    .Some(out)
+}
+
+/// A set of pages as a bitmap: 32 KiB of memory for each GiB of 4 KiB pages. Adding a page that
+/// is present and removing one that is not both answer false, which is how the allocator notices
+/// a double free or a double allocation.
+priv struct PageSet {
+    words: Vec<u64>
+    count: u64
+    /// No word before this one has a bit set.
+    low: u64
+    /// No run of this many pages exists; 0 when nobody has looked since pages were added.
+    no_run: u64
+}
+
+priv fn pageset_new() -> PageSet { PageSet { words: [], count: 0, low: 0, no_run: 0 } }
+
+@inline
+priv fn pageset_has(s: PageSet, page: u64) -> bool {
+    let w = page >> 6
+    w < s.words.len() && ((s.words[w] >> (page & 63)) & 1) == 1
+}
+
+/// The bits of word `w` that `start..end` covers.
+@inline
+priv fn word_mask(w: u64, start: u64, end: u64) -> u64 {
+    let base = w << 6
+    let lo = if start > base { start - base } else { 0 }
+    let hi = if end - base < 64 { end - base } else { 64 }
+    let upto = if hi == 64 { std.u64.MAX } else { (1u64 << hi) - 1 }
+    upto & (std.u64.MAX << lo)
+}
+
+priv fn pageset_add(mut s: PageSet, run: Run) -> bool {
+    if run.len == 0 { return true }
+    let end = run.start + run.len
+    let last = (end - 1) >> 6
+    if s.words.len() <= last {
+        s.words.reserve(last + 1 - s.words.len())
+        while s.words.len() <= last { s.words.push(0) }
+    }
+    let first = run.start >> 6
+    for w in first..last + 1 {
+        if (s.words[w] & word_mask(w, run.start, end)) != 0 { return false }
+    }
+    for w in first..last + 1 { s.words[w] |= word_mask(w, run.start, end) }
+    s.count += run.len
+    if first < s.low { s.low = first }
+    s.no_run = 0
+    true
+}
+
+priv fn pageset_remove(mut s: PageSet, run: Run) -> bool {
+    if run.len == 0 { return true }
+    let end = run.start + run.len
+    let first = run.start >> 6
+    let last = (end - 1) >> 6
+    if last >= s.words.len() { return false }
+    for w in first..last + 1 {
+        let mask = word_mask(w, run.start, end)
+        if (s.words[w] & mask) != mask { return false }
+    }
+    for w in first..last + 1 { s.words[w] &= ~word_mask(w, run.start, end) }
+    s.count -= run.len
+    true
+}
+
+/// Takes the lowest page out of the set.
+priv fn pageset_pop_low(mut s: PageSet) -> Option<u64> {
+    if s.count == 0 { return .None }
+    while s.words[s.low] == 0 { s.low += 1 }
+    let word = s.words[s.low]
+    s.words[s.low] = word & (word - 1)
+    s.count -= 1
+    .Some((s.low << 6) + word.trailing_zeros())
+}
+
+/// The first page at or after `from` that is in the set, or `.None`.
+priv fn pageset_next(s: PageSet, from: u64) -> Option<u64> {
+    let w = from >> 6
+    if w >= s.words.len() { return .None }
+    let word = s.words[w] & (std.u64.MAX << (from & 63))
+    while word == 0 {
+        w += 1
+        if w == s.words.len() { return .None }
+        word = s.words[w]
+    }
+    .Some((w << 6) + word.trailing_zeros())
+}
+
+/// The first page at or after `from` that is not in the set.
+priv fn pageset_next_gap(s: PageSet, from: u64) -> u64 {
+    let w = from >> 6
+    if w >= s.words.len() { return from }
+    let word = ~s.words[w] & (std.u64.MAX << (from & 63))
+    while word == 0 {
+        w += 1
+        if w == s.words.len() { return w << 6 }
+        word = ~s.words[w]
+    }
+    (w << 6) + word.trailing_zeros()
+}
+
+/// The lowest run of `n` pages in the set. A failed search is remembered, so a fragmented set is
+/// scanned once per batch of freed pages and not once per allocation.
+priv fn pageset_find_run(mut s: PageSet, n: u64) -> Option<u64> {
+    if n > s.count || (s.no_run != 0 && n >= s.no_run) { return .None }
+    let at = s.low << 6
+    while pageset_next(s, at) is .Some(start) {
+        let end = pageset_next_gap(s, start)
+        if end - start >= n { return .Some(start) }
+        at = end
+    }
+    s.no_run = n
+    .None
+}
+
+/// Every maximal run of the set, lowest first.
+priv fn pageset_runs(s: PageSet) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let at: u64 = 0
+    while pageset_next(s, at) is .Some(start) {
+        let end = pageset_next_gap(s, start)
+        out.push(Run { start, len: end - start })
+        at = end
+    }
+    out
+}

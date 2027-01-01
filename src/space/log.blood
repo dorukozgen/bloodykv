@@ -1,0 +1,106 @@
+/// The free-space log: what each commit took and gave back, as a stream of small entries.
+///
+/// The newest end of the stream lives inside the meta page, so a small commit records its page
+/// traffic without writing any page for it. When that tail is full the stream moves into pages
+/// of its own, chained from newest to oldest. A checkpoint restarts the stream from a list of
+/// every free page, which bounds how much there is to replay when a database is opened.
+///
+/// An entry is an operation byte and two LEB128 numbers. Entries may straddle pages: a reader
+/// joins the chain and the tail into one stream first.
+namespace bloodykv
+
+/// Transaction `a` committed and left the file with `b` pages in use. Pages it added start free.
+priv const OP_TXN: u8 = 1
+/// The pages `a..a + b` were free and now hold data.
+priv const OP_ALLOC: u8 = 2
+/// The pages `a..a + b` hold data only older snapshots can reach.
+priv const OP_RETIRE: u8 = 3
+/// The stream starts here, as transaction `a` left it, with `b` pages in use.
+priv const OP_BASE: u8 = 4
+/// The pages `a..a + b` were free at the base.
+priv const OP_FREE: u8 = 5
+
+/// Pages the commit of `txn` stopped using.
+priv struct Retired { txn: u64, runs: Vec<Run> }
+
+priv fn log_push(mut out: std.bytes.Bytes, op: u8, a: u64, b: u64) {
+    let room: [u8; 24] = [0; 24]
+    room[0] = op
+    // `put_u64_varint` answers how many bytes it wrote, not where it stopped.
+    let at = 1 + bind.put_u64_varint(mut room, 1, a)
+    let end = at + bind.put_u64_varint(mut room, at, b)
+    out.push_bytes(room[..end])
+}
+
+priv fn log_push_runs(mut out: std.bytes.Bytes, op: u8, runs: [Run]) {
+    for r in runs { log_push(mut out, op, r.start, r.len) }
+}
+
+/// The allocator state a log describes, built one entry at a time. Every entry is checked against
+/// the state so far: a page freed twice, allocated twice or never heard of is damage.
+priv struct Replay {
+    free: PageSet
+    /// Batches newer than `settled`: still needed by the other meta slot's snapshot.
+    late: Vec<Retired>
+    page_count: u64
+    txn: u64
+    settled: u64
+    started: bool
+}
+
+priv fn replay_new(settled: u64) -> Replay {
+    Replay { free: pageset_new(), late: [], page_count: 0, txn: 0, settled, started: false }
+}
+
+/// Applies one entry; answers false when it contradicts the state.
+priv fn replay_entry(mut r: Replay, op: u8, a: u64, b: u64) -> bool {
+    if op == OP_BASE {
+        if r.started || b < FIRST_PAGE || b >= PAGE_LIMIT { return false }
+        r.started = true
+        r.txn = a
+        r.page_count = b
+        if a > r.settled { r.late.push(Retired { txn: a, runs: [] }) }
+        return true
+    }
+    if !r.started { return false }
+    if op == OP_TXN {
+        if a <= r.txn || b < FIRST_PAGE || b >= PAGE_LIMIT { return false }
+        let old = r.page_count
+        r.txn = a
+        r.page_count = b
+        if a > r.settled { r.late.push(Retired { txn: a, runs: [] }) }
+        return if b >= old {
+            pageset_add(mut r.free, Run { start: old, len: b - old })
+        } else {
+            pageset_remove(mut r.free, Run { start: b, len: old - b })
+        }
+    }
+    if a < FIRST_PAGE || b == 0 || a >= r.page_count || b > r.page_count - a { return false }
+    let run = Run { start: a, len: b }
+    if op == OP_ALLOC { return pageset_remove(mut r.free, run) }
+    if op != OP_RETIRE && op != OP_FREE { return false }
+    if r.txn > r.settled {
+        let last = r.late.len() - 1
+        r.late[last].runs.push(run)
+    }
+    pageset_add(mut r.free, run)
+}
+
+/// Replays a whole stream; answers false when it is malformed or contradicts itself.
+priv fn replay_stream(mut r: Replay, stream: [u8]) -> bool {
+    let at: u64 = 0
+    while at < stream.len() {
+        let op = stream[at]
+        let .Ok { value: a, next: mid } = bind.read_uleb128(stream, at + 1) else { return false }
+        let .Ok { value: b, next: end } = bind.read_uleb128(stream, mid) else { return false }
+        if !replay_entry(mut r, op, a, b) { return false }
+        at = end
+    }
+    // What the older snapshot still needs is unreferenced, but not free yet.
+    for batch in r.late {
+        for run in batch.runs {
+            if !pageset_remove(mut r.free, run) { return false }
+        }
+    }
+    r.started
+}
