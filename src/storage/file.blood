@@ -1,0 +1,84 @@
+/// The file operations the engine is built on, and what it may assume about them. Everything
+/// goes through `std.sys.Fs`, so tests can put a failing or crashing file system underneath.
+namespace bloodykv
+
+/// How the open file behaves, decided once when it is opened.
+@derive(Copy)
+priv struct FileTraits {
+    /// A mapping shows what is written to the file after it was made.
+    ///
+    /// Linux maps the page cache itself, so this holds there. POSIX leaves it unspecified for the
+    /// private mappings `std.sys.Fs` makes, and virtual file systems answer with a copy, so
+    /// everywhere else a transaction gets a mapping at least as new as its snapshot.
+    live_maps: bool
+    /// The flush that makes a commit record durable. `fdatasync` is enough on Linux, where it
+    /// reaches the medium and skips the timestamps; elsewhere `Ordered` may only order writes.
+    flush: std.os.SyncMode
+}
+
+priv fn file_traits(fd: std.os.Fd) -> FileTraits needs { std.sys.Fs } {
+    let linux = std.os.target() is .Linux && std.sys.Fs.native_fd(fd).is_some()
+    FileTraits { live_maps: linux, flush: if linux { .Ordered } else { .Stable } }
+}
+
+priv fn file_open(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.open(path, how)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail Error.NotFound
+        std.sys.IoError { kind: .Exists, .. } => fail Error.Exists
+        e => fail io_error(.Open, e)
+    }
+}
+
+/// Keeps every other handle out, in this process and in others, until the file is closed.
+priv fn file_lock(fd: std.os.Fd) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail Error.Locked
+        e => fail io_error(.Lock, e)
+    }
+}
+
+priv fn file_size(fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.size(fd)? } catch { e => fail io_error(.Stat, e) }
+}
+
+priv fn file_write(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let n = try { std.sys.Fs.write_at(fd, at, bytes)? } catch { e => fail io_error(.Write, e) }
+    if n != bytes.len() { fail Error.Io { op: .Write, code: std.os.EIO } }
+}
+
+/// A failed flush, a full disk included: the system may have dropped pages it had accepted, so
+/// unlike `DiskFull` this never means that trying again is safe.
+priv fn sync_error(e: std.sys.IoError) -> Error { Error.Io { op: .Sync, code: errno_of(e.kind) } }
+
+/// Makes sure everything written so far reaches the medium before anything written later.
+priv fn file_barrier(fd: std.os.Fd) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.sync(fd, .Ordered)? } catch { e => fail sync_error(e) }
+}
+
+/// Makes everything written so far durable.
+priv fn file_flush(fd: std.os.Fd, traits: FileTraits) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.sync(fd, traits.flush)? } catch { e => fail sync_error(e) }
+}
+
+priv fn file_resize(fd: std.os.Fd, len: u64) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.truncate(fd, len)? } catch { e => fail io_error(.Resize, e) }
+}
+
+priv fn file_map(fd: std.os.Fd) -> std.ReadMap needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.mmap_ro_fd(fd)? } catch { e => fail io_error(.Map, e) }
+}
+
+/// Makes a newly created file's name durable along with its contents.
+priv fn file_sync_parent(path: str) needs { std.sys.Fs } fails { Error } {
+    let dir = std.path.parent(path) ?? ""
+    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? } catch { e => fail io_error(.Sync, e) }
+}
+
+/// How long to make a file that must hold `need` bytes. Growing ahead of need keeps mappings
+/// valid across many commits; the space is not reserved, and closing gives the excess back.
+priv fn file_growth(len: u64, need: u64) -> u64 {
+    if need <= len { return len }
+    let step = std.num.clamp(len / 2, 64 * 1024, 256 * 1024 * 1024)
+    let goal = std.num.max(need, len + step)
+    (goal + 0xffff) / 0x10000 * 0x10000
+}
