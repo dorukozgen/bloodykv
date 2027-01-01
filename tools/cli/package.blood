@@ -1,7 +1,6 @@
 /// `bloodykv_cli`: looks into a database file from the command line.
 Package {
     name: "bloodykv_cli"
-    version: "0.1.0"
     src: "."
     entry: "bloodykv_cli.main"
     caps: [.Env, .Fs, .Stdio]

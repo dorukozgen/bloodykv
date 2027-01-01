@@ -24,7 +24,7 @@ SECTIONS = [
     ("Looking inside", ["Stats", "TableStats", "Report"]),
     ("Errors", ["Error", "Damage", "IoOp"]),
 ]
-LIMITS = "Limits"
+REST = "Versions and limits"
 
 INTRO = """\
 # API reference
@@ -103,7 +103,7 @@ class Reference:
             if re.match(r"pub (linear )?(struct|enum)", self.items[name]["sig"]):
                 self.problems.append(f"{name} is in no section of tools/api.py")
         parts = [INTRO]
-        for title, names in [*SECTIONS, (LIMITS, [])]:
+        for title, names in [*SECTIONS, (REST, [])]:
             inside = ", ".join(f"[{n}](#{anchor(n)})" for n in names or sorted(rest))
             parts.append(f"- [{title}](#{anchor(title.replace(' ', '-'))}): {inside}\n")
         text = parts[0] + "\n" + "".join(parts[1:])
@@ -114,7 +114,7 @@ class Reference:
                 for member in sorted(self.items, key=self.position):
                     if member.startswith(name + "."):
                         text += "\n" + self.entry(member, "####")
-        text += f"\n## {LIMITS}\n"
+        text += f"\n## {REST}\n"
         for name in sorted(rest):
             text += "\n" + self.entry(name, "###")
         return text

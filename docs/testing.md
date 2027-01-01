@@ -8,6 +8,7 @@ python3 tests/mutants.py                     # do the tests notice a broken engi
 python3 tests/format.py                      # does a reader that shares no code agree with the engine?
 python3 tests/kill.py                        # does a database survive programs that are killed?
 python3 tests/c.py                           # does the C interface do what it says, whatever a program does?
+python3 tests/golden.py                      # can databases of earlier releases still be used?
 ```
 
 Tests whose name ends in random histories take a seed. By default they run with seeds 0 to 7; a
@@ -70,6 +71,11 @@ The engine writes databases with random histories (`tools/samples`). The reader 
 specification says about each, and has to find the same entries. Then pages of a single-flush commit are
 damaged, and both have to go back to the same older commit.
 
+**Databases of earlier releases** (`tests/golden.py`). Each [release](releases.md) leaves a few databases in
+`tests/golden/`, with a list of what they hold. Together they have pages of every size in use, long values, a
+free-space log of its own pages and a commit with a single flush. The engine has to find every entry in them,
+and to be able to go on writing.
+
 **The protocol** (`tests/protocol_tests.blood`). A model of the commit protocol and of the rule for
 reusing pages, with a reader, commits with two flushes, with one and with none, deferred commits made
 durable later, transactions given up half way, and a crash at any point with every subset of unflushed
@@ -88,11 +94,11 @@ one, and what was open before has to go on working. At the end comes a storm: a 
 any order and with handles that may be good or not, after which every file has to be free again. The example in
 [c.md](c.md) is compiled, and has to print what it says there.
 
-**Platforms and sanitizers.** CI runs the test suite, the reader in Python, the killed programs and the C
-program on Linux on x86-64 and arm64 and on macOS on arm64. On Linux on x86-64 it also tries more histories and
-the broken engines below, and runs the suite under the address and undefined behavior sanitizers, the tests with
-threads under the thread sanitizer, and the C program under all three. The address sanitizer also finds memory that
-is not freed once everything is closed.
+**Platforms and sanitizers.** CI runs the test suite, the reader in Python, the databases of earlier releases,
+the killed programs and the C program on Linux on x86-64 and arm64 and on macOS on arm64. On Linux on x86-64 it
+also tries more histories and the broken engines below, and runs the suite under the address and undefined
+behavior sanitizers, the tests with threads under the thread sanitizer, and the C program under all three. The
+address sanitizer also finds memory that is not freed once everything is closed.
 
 ## Power loss
 

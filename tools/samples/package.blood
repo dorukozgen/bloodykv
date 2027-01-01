@@ -1,7 +1,6 @@
 /// `bloodykv_samples`: databases for checking readers of the file format.
 Package {
     name: "bloodykv_samples"
-    version: "0.1.0"
     src: "."
     entry: "bloodykv_samples.main"
     caps: [.Env, .Fs, .Stdio]

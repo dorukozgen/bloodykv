@@ -15,7 +15,8 @@ deferred commits and the like are, the [guide](guide.md) explains.
 
 ## Building it
 
-With Blood 0.0.30, and Clang 16 or newer:
+Every [release](releases.md#what-is-in-a-release) has the header and both kinds of library ready to use. To build
+them, take Blood 0.0.30, and Clang 16 or newer:
 
 ```sh
 blood build bloodykv_c --emit staticlib --rt-prefix bkv -o libbloodykv.a
@@ -25,6 +26,9 @@ cc -I bindings/c -o example example.c libbloodykv.a -pthread
 For a shared library, use `--emit cdylib -o libbloodykv.so`, or `.dylib` on macOS. The header needs
 `--rt-prefix bkv` in either case. On x86-64, the library is for processors with AVX2, unless `BLOOD_CPU=generic`
 is set while it is built.
+
+The shared library has no version in its name, and until 1.0 a minor release may change the interface. So give a
+program a library of its own, rather than one that others replace.
 
 ## A complete program
 

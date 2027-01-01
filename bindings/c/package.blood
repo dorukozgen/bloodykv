@@ -5,7 +5,6 @@
 /// has no `unsafe` code either.
 Package {
     name: "bloodykv_c"
-    version: "0.1.0"
     src: "."
     caps: [.Clock, .Fs]
     deps: [Dep { name: "bloodykv", caps: [.Fs] }]

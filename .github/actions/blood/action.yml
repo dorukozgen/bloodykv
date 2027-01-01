@@ -1,0 +1,24 @@
+name: Install Blood
+description: Installs the version of Blood that workspace.blood pins, and on Linux the Clang that it needs.
+
+runs:
+  using: composite
+  steps:
+    - name: Install Clang
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install --yes --no-install-recommends clang libclang-rt-dev lld
+    - name: Install Blood
+      shell: bash
+      env:
+        # The commit is that of the release. Its installer checks the compiler against the checksums published with
+        # the release.
+        VERSION: 0.0.30
+        COMMIT: c28f09053cb2fdabfd3bd6ee6aa8222ad3614309
+      run: |
+        curl --fail --silent --show-error --location --proto '=https' --output "$RUNNER_TEMP/install.sh" \
+          "https://raw.githubusercontent.com/anomalyco/blood/$COMMIT/tools/install/install.sh"
+        sh "$RUNNER_TEMP/install.sh" --version "$VERSION"
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"

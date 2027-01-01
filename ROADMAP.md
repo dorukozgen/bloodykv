@@ -78,6 +78,8 @@ lose or damage data stops everything else.
       about seven times as long.
 - [ ] Bindings for other languages on top of it.
 - [x] Continuous tests on arm64 and on macOS.
+- [x] Versions that promise something, and releases that CI builds and tries before it publishes them:
+      [docs/releases.md](docs/releases.md).
 - [ ] A page source for WebAssembly, where files cannot be mapped.
 
 ## Production readiness
