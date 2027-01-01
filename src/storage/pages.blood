@@ -6,6 +6,12 @@
 ///
 /// A page is checked in full the first time anyone reads it after the database was opened, or
 /// every time when the database was opened that way. `Seen` remembers which pages passed.
+///
+/// That is enough for what is on the disk. But what the system could not write, it may drop from its
+/// memory at any time, even before anyone hears of the failure, and show the old content of the disk.
+/// It does so in blocks of at least 4096 bytes. In a page of that size the header changes along with
+/// the rest, and no longer answers to the reference. In anything larger it may not. So larger pages
+/// and long values are checked every time until their commit is on the disk.
 namespace bloodykv
 
 /// One bit for each page that passed its checks, shared by every transaction on a database.
@@ -27,6 +33,12 @@ priv fn seen_has(s: Seen, page: u64) -> bool {
 priv fn seen_mark(s: Seen, page: u64) {
     let w = page >> 6
     if w < s.bits.len() { let _ = s.bits[w].fetch_or(1u64 << (page & 63), .Relaxed) }
+}
+
+@inline
+priv fn seen_clear(s: Seen, page: u64) {
+    let w = page >> 6
+    if w < s.bits.len() { let _ = s.bits[w].fetch_and(~(1u64 << (page & 63)), .Relaxed) }
 }
 
 /// A `Seen` with room for `pages`, holding everything `old` held.
@@ -55,6 +67,8 @@ priv struct Pages {
     verify: VerifyReads
     /// The newest transaction whose pages the mapping is sure to show.
     as_of: u64
+    /// The newest commit that was on the disk when the transaction began.
+    sure: u64
 }
 
 /// Whether page `number` already passed its checks and need not pass them again.
@@ -64,7 +78,16 @@ priv fn pages_known(s: Pages, number: u64) -> bool {
     s.seen.with { m => seen_has(m, number) }
 }
 
-priv fn pages_mark(s: Pages, number: u64) { s.seen.with { m => seen_mark(m, number) } }
+/// Remembers that the page or long value `p` at `number` passed its checks, if it will stay as it is.
+priv fn pages_passed(s: Pages, number: u64, p: [u8]) {
+    if p.len() <= MIN_PAGE_SIZE || page_txn(p) <= s.sure { s.seen.with { m => seen_mark(m, number) } }
+}
+
+/// Notes that `p` was just written at `number`, over something else. This very process computed its
+/// checksum from these very bytes.
+priv fn pages_written(s: Pages, number: u64, p: [u8]) {
+    s.seen.with { m => if p.len() <= MIN_PAGE_SIZE { seen_mark(m, number) } else { seen_clear(m, number) } }
+}
 
 impl PageSource for Pages {
     @inline
@@ -86,7 +109,7 @@ impl PageSource for Pages {
         if !long_header_ok(span, len) { fail corrupt(number, .Kind) }
         if !(pages_known(s, number) && page_answers_to(span, head)) {
             if !page_is_intact(span, head) { fail corrupt(number, .Checksum) }
-            pages_mark(s, number)
+            pages_passed(s, number, span)
         }
         span[PAGE_HEADER..]
     }
@@ -95,7 +118,7 @@ impl PageSource for Pages {
 @cold
 priv fn pages_check_node(s: Pages, r: u64) -> [u8] from { s } fails { Error } {
     let p = image_node(s.map.view_of(), s.page_size, s.page_count, r)?
-    pages_mark(s, ref_number(r))
+    pages_passed(s, ref_number(r), p)
     p
 }
 

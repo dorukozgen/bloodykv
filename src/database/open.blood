@@ -107,7 +107,7 @@ priv fn recover(file: std.os.Fd, path: str, options: Options) -> Opened needs { 
     let idle = Vec.new_linear<Pages>()
     idle.push_linear(Pages {
         map, seen: seen.share(), page_size: m.page_size, page_count: m.page_count,
-        verify: options.verify_reads, as_of: m.txn,
+        verify: options.verify_reads, as_of: m.txn, sure: m.txn,
     })
     let usage = space_usage(space)
     let writer = Writer {
@@ -117,7 +117,7 @@ priv fn recover(file: std.os.Fd, path: str, options: Options) -> Opened needs { 
         session: std.num.min(m.session + 1, LAST_SESSION), recorded: false, unflushed_bytes: 0, unclear: false,
     }
     let state = State {
-        live, readings: [], idle, seen, writer: .Some(writer), usage, poisoned: false, next_tx: 0,
+        live, sure: m.txn, readings: [], idle, seen, writer: .Some(writer), usage, poisoned: false, next_tx: 0,
     }
     Opened { state, page_size: m.page_size }
 }
