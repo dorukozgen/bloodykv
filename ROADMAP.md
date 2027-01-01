@@ -55,7 +55,7 @@ lose or damage data stops everything else.
 - [x] Named tables, ranges from both ends, prefixes, savepoints, statistics, verification.
 - [x] A command-line tool to inspect, check and compact a database.
 - [x] A guide and examples whose code is compiled and run by the tests.
-- [ ] A reference for the whole API, generated from the source.
+- [x] A reference for the whole API, generated from the source: [docs/api.md](docs/api.md).
 - [ ] Compacting a database in place. Today it is copied into a new file.
 
 ## Phase 6: performance

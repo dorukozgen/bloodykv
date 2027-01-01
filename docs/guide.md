@@ -10,7 +10,8 @@
 - [Good to know](#good-to-know)
 
 Function names below leave out the `bloodykv.` prefix. Everything that may touch the file needs
-`std.sys.Fs`, and everything that can fail fails with `Error`.
+`std.sys.Fs`, and everything that can fail fails with `Error`. The [API reference](api.md) lists all
+functions and types.
 
 ## Opening and closing
 

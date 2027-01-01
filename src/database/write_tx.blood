@@ -209,6 +209,7 @@ pub fn WriteTx.get(tx: WriteTx, table: Table, key: [u8]) -> Option<[u8]> from { 
     tree_get(tx, write_tree(tx, table)?, key)?
 }
 
+/// Whether the table has an entry for `key`, with the changes of this transaction.
 pub fn WriteTx.contains(tx: WriteTx, table: Table, key: [u8]) -> bool fails { Error } {
     tree_contains(tx, write_tree(tx, table)?, key)?
 }

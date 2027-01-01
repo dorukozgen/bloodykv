@@ -28,7 +28,7 @@ jobs:
       matrix:
         include:
           - name: Check and lint
-            run: blood check && blood lint
+            run: blood check && blood lint && python3 tools/api.py --check
           - name: Tests
             run: blood test
           - name: Tests, optimized build
