@@ -1,4 +1,4 @@
-"""Breaks the engine on purpose, one rule at a time, and checks that the tests notice.
+"""Breaks the engine and its C interface on purpose, one rule at a time, and checks that the tests notice.
 
 Usage: python3 tests/mutants.py [NAME...]
 
@@ -13,6 +13,9 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+# In place of a test's name: tests/c.py must notice.
+C_TESTS = "the C tests"
 
 # name: (file, code to replace, replacement, tests that must notice)
 MUTANTS = {
@@ -148,24 +151,78 @@ MUTANTS = {
         "",
         "evening out nodes",
     ),
+    "handles of ended transactions accepted": (
+        "bindings/c/handles.blood",
+        ".Some(o) if o.number == tx.number => (lease, o)",
+        ".Some(o) => (lease, o)",
+        C_TESTS,
+    ),
+    "a database closed under its write transaction": (
+        "bindings/c/database.blood",
+        "            std.hot.box_restore(move lease, move shared)\n",
+        "            std.hot.box_retire(move lease)\n            db_leave(move shared)\n            if writing { return }\n",
+        C_TESTS,
+    ),
+    "a thread left waiting for itself": (
+        "bindings/c/handles.blood",
+        "== std.perf.thread_id() {",
+        "== 1 {",
+        C_TESTS,
+    ),
+    "calls with one database refusing each other": (
+        "bindings/c/handles.blood",
+        ".Busy => if n >= EAGER_TRIES { std.sys.Clock.sleep(std.time.nanos(50_000)) }",
+        ".Busy => { let _ = n; fail Refused { status: BUSY } }",
+        C_TESTS,
+    ),
+    "places of transactions used only once": (
+        "bindings/c/transaction.blood",
+        "    o.seats.with_mutex { mut s => s.free.push(tx.seat) }\n",
+        "",
+        C_TESTS,
+    ),
+    "values cut to the size of a buffer": (
+        "bindings/c/entries.blood",
+        "if value.len() > buffer.len() {",
+        "if false {",
+        C_TESTS,
+    ),
+    "a range that goes past what did not fit": (
+        "bindings/c/range.blood",
+        "if key_len > key_buffer.len() || value_len > value_buffer.len() {",
+        "if key_len > key_buffer.len() {",
+        C_TESTS,
+    ),
+    "a failed flush told like any other failure": (
+        "bindings/c/status.blood",
+        "        .Io { op: .Sync, .. } => SYNC_FAILED\n",
+        "",
+        C_TESTS,
+    ),
 }
 
 
 def check(name: str, scratch: pathlib.Path) -> tuple[str, bool, str]:
     file, old, new, tests = MUTANTS[name]
     copy = scratch / "".join(c if c.isalnum() else "-" for c in name)
-    shutil.copytree(ROOT, copy, ignore=shutil.ignore_patterns(".git", ".blood", "bench-out*", "target", "benchmarks", "tools", "examples"))
+    ignored = [".git", ".blood", "bench-out*", "target", "benchmarks", "tools", "examples"]
+    members, command = '"."', ["blood", "test", "-k", tests]
+    if tests == C_TESTS:
+        members, command = '".", "bindings/c"', [sys.executable, "tests/c.py"]
+    else:
+        ignored.append("bindings")
+    shutil.copytree(ROOT, copy, ignore=shutil.ignore_patterns(*ignored))
     workspace = copy / "workspace.blood"
-    workspace.write_text('Workspace { members: ["."], toolchain: "0.0.30" }\n', encoding="utf-8")
+    workspace.write_text(f'Workspace {{ members: [{members}], toolchain: "0.0.30" }}\n', encoding="utf-8")
     target = copy / file
     source = target.read_text(encoding="utf-8")
     if source.count(old) != 1:
         return name, False, f"expected one match in {file}, found {source.count(old)}"
     target.write_text(source.replace(old, new), encoding="utf-8")
-    run = subprocess.run(["blood", "test", "-k", tests], cwd=copy, capture_output=True, text=True, check=False)
-    output = run.stdout + run.stderr
-    if "refused=0" not in output:
-        return name, False, "the mutant does not compile:\n" + output[-2000:]
+    compiled = subprocess.run(["blood", "check"], cwd=copy, capture_output=True, text=True, check=False)
+    if compiled.returncode != 0:
+        return name, False, "the mutant does not compile:\n" + (compiled.stdout + compiled.stderr)[-2000:]
+    run = subprocess.run(command, cwd=copy, capture_output=True, text=True, check=False)
     return name, run.returncode != 0, "not noticed by: " + tests
 
 
