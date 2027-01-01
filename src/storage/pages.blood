@@ -1,0 +1,107 @@
+/// A snapshot's pages, read in place from a mapping of the database file.
+///
+/// Each transaction owns the mapping it reads through, so the slices it hands out cannot outlive
+/// it: the compiler rejects a program that tries. Nobody writes to a page a live snapshot can
+/// reach, so those slices never change either.
+///
+/// A page is checked in full the first time anyone reads it after the database was opened, or
+/// every time when the database was opened that way. `Seen` remembers which pages passed.
+namespace bloodykv
+
+/// One bit for each page that passed its checks, shared by every transaction on a database.
+priv struct Seen { bits: Vec<Atomic<u64>> }
+
+priv fn seen_new(pages: u64) -> Seen { Seen { bits: std.Vec.zeroed_atomic_u64((pages + 63) >> 6) } }
+
+/// How many pages a `Seen` has room for; pages past it are checked every time.
+@inline
+priv fn seen_room(s: Seen) -> u64 { s.bits.len() << 6 }
+
+@inline
+priv fn seen_has(s: Seen, page: u64) -> bool {
+    let w = page >> 6
+    w < s.bits.len() && ((s.bits[w].load(.Relaxed) >> (page & 63)) & 1) == 1
+}
+
+@inline
+priv fn seen_mark(s: Seen, page: u64) {
+    let w = page >> 6
+    if w < s.bits.len() { let _ = s.bits[w].fetch_or(1u64 << (page & 63), .Relaxed) }
+}
+
+/// A `Seen` with room for `pages`, holding everything `old` held.
+priv fn seen_grow(old: Seen, pages: u64) -> Seen {
+    let grown = seen_new(pages)
+    for w in 0..std.num.min(old.bits.len(), grown.bits.len()) {
+        grown.bits[w].store(old.bits[w].load(.Relaxed), .Relaxed)
+    }
+    grown
+}
+
+/// How often a page read from the file is checked against its checksum.
+@derive(Copy, Eq, Show)
+pub enum VerifyReads {
+    /// The first time it is read after opening, and never again while the database stays open.
+    FirstUse
+    /// Every time. Slower, and notices damage that happens to the file while it is open.
+    Always
+}
+
+priv struct Pages {
+    map: std.ReadMap
+    seen: Shared<Seen>
+    page_size: u64
+    page_count: u64
+    verify: VerifyReads
+    /// The newest transaction whose pages the mapping is sure to show.
+    as_of: u64
+}
+
+/// Whether page `number` already passed its checks and need not pass them again.
+@inline
+priv fn pages_known(s: Pages, number: u64) -> bool {
+    if number >= s.page_count || s.verify is .Always { return false }
+    s.seen.with { m => seen_has(m, number) }
+}
+
+priv fn pages_mark(s: Pages, number: u64) { s.seen.with { m => seen_mark(m, number) } }
+
+impl PageSource for Pages {
+    @inline
+    fn node(s: Self, r: u64) -> [u8] fails { Error } {
+        let number = ref_number(r)
+        if pages_known(s, number) {
+            let p = s.map.view_of()[number * s.page_size..(number + 1) * s.page_size]
+            if page_answers_to(p, r) { return p }
+        }
+        pages_check_node(s, r)?
+    }
+
+    fn long(s: Self, head: u64, len: u64) -> [u8] fails { Error } {
+        let number = ref_number(head)
+        let span = image_long_span(s.map.view_of(), s.page_size, s.page_count, head, len)?
+        if !long_header_ok(span, len) { fail corrupt(number, .Kind) }
+        if !(pages_known(s, number) && page_answers_to(span, head)) {
+            if !page_is_intact(span, head) { fail corrupt(number, .Checksum) }
+            pages_mark(s, number)
+        }
+        span[PAGE_HEADER..]
+    }
+}
+
+@cold
+priv fn pages_check_node(s: Pages, r: u64) -> [u8] from { s } fails { Error } {
+    let p = image_node(s.map.view_of(), s.page_size, s.page_count, r)?
+    pages_mark(s, ref_number(r))
+    p
+}
+
+priv fn pages_close(move s: Pages) {
+    let Pages { map, seen, .. } = move s
+    unmap(move map)
+    seen.release()
+}
+
+/// Gives up a mapping. Unmapping can only fail for a mapping that was never valid, and there is
+/// nothing a caller could do about it, so a failure is dropped.
+priv fn unmap(move map: std.ReadMap) { let _ = try map.close() }
