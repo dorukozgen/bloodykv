@@ -93,33 +93,36 @@ priv fn meta_encode_into(mut p: [u8], m: Meta, slot: u64) {
 /// Reads slot `slot` from `p`, which starts at the slot and may run past its end.
 priv fn meta_decode(p: [u8], slot: u64) -> Slot {
     if p.len() < META_FIXED || !is_magic(p) { return .Foreign }
-    let version = std.bytes.load_u32_le(p, META_AT_VERSION)
-    let features = std.bytes.load_u32_le(p, META_AT_FEATURES)
     let page_size = std.bytes.load_u32_le(p, META_AT_PAGE_SIZE).to_u64()
     if !is_page_size(page_size) || p.len() < page_size { return .Damaged }
-    let page = p[..page_size]
-    if meta_sum(page, slot) != std.bytes.load_u64_le(p, META_AT_CHECKSUM) { return .Damaged }
+    // After a failed flush the file may show something else from one moment to the next. So this looks
+    // at a copy, and at nothing that is not covered by its checksum.
+    let page = p[..page_size].to_vec()
+    if !is_magic(page) || meta_sum(page, slot) != std.bytes.load_u64_le(page, META_AT_CHECKSUM)
+        || std.bytes.load_u32_le(page, META_AT_PAGE_SIZE).to_u64() != page_size { return .Damaged }
+    let version = std.bytes.load_u32_le(page, META_AT_VERSION)
+    let features = std.bytes.load_u32_le(page, META_AT_FEATURES)
     if version != FORMAT_VERSION || features != 0 { return .Newer { version, features } }
-    let tail_len = std.bytes.load_u32_le(p, META_AT_TAIL_LEN).to_u64()
-    let page_count = std.bytes.load_u64_le(p, META_AT_PAGE_COUNT)
-    let txn = std.bytes.load_u64_le(p, META_AT_TXN)
-    let unflushed = std.bytes.load_u64_le(p, META_AT_UNFLUSHED)
+    let tail_len = std.bytes.load_u32_le(page, META_AT_TAIL_LEN).to_u64()
+    let page_count = std.bytes.load_u64_le(page, META_AT_PAGE_COUNT)
+    let txn = std.bytes.load_u64_le(page, META_AT_TXN)
+    let unflushed = std.bytes.load_u64_le(page, META_AT_UNFLUSHED)
     if tail_len > meta_tail_room(page_size) || page_count < FIRST_PAGE || page_count >= PAGE_LIMIT || unflushed > txn {
         return .Damaged
     }
     let tail = std.bytes.Bytes.new()
-    tail.push_bytes(page[META_FIXED..META_FIXED + tail_len])
+    tail.push_bytes(page.view_of()[META_FIXED..META_FIXED + tail_len])
     .Valid {
         meta: Meta {
             page_size,
             txn,
             page_count,
-            catalog: std.bytes.load_u64_le(p, META_AT_CATALOG),
-            tables: std.bytes.load_u64_le(p, META_AT_TABLES),
-            log_head: std.bytes.load_u64_le(p, META_AT_LOG_HEAD),
-            log_pages: std.bytes.load_u64_le(p, META_AT_LOG_PAGES),
-            base_pages: std.bytes.load_u64_le(p, META_AT_BASE_PAGES),
-            session: std.bytes.load_u32_le(p, META_AT_SESSION).to_u64(),
+            catalog: std.bytes.load_u64_le(page, META_AT_CATALOG),
+            tables: std.bytes.load_u64_le(page, META_AT_TABLES),
+            log_head: std.bytes.load_u64_le(page, META_AT_LOG_HEAD),
+            log_pages: std.bytes.load_u64_le(page, META_AT_LOG_PAGES),
+            base_pages: std.bytes.load_u64_le(page, META_AT_BASE_PAGES),
+            session: std.bytes.load_u32_le(page, META_AT_SESSION).to_u64(),
             unflushed,
             tail,
         },
