@@ -37,9 +37,17 @@ fails once, in a run of its own, with an I/O error and with a full disk. The err
 truth: whether the transaction is stored, whether the handle can go on, and what a reopened
 database holds.
 
+**Reusing pages** (`tests/reuse_tests.blood`). The test notes every page of every snapshot by walking its
+trees. During a random history with readers, savepoints and transactions that are given up, it looks at each
+write, which must not touch a page of the newest snapshot, of those the two commit records describe, or of
+one that is being read.
+
 **Single-flush commits** (`tests/single_flush_tests.blood`). They take part in all random histories. Some
-tests count flushes, and one puts back, page by page, what a lost session had written to the same places
-under the same commit number.
+tests count flushes, and two put back, page by page, what a lost session or a transaction that was given up
+had written to the same places under the same commit number.
+
+**Dropped blocks** (`tests/dropped_tests.blood`). A block of a deferred commit's data goes back to what the
+disk has, as if the system had dropped it. Reading it must fail.
 
 **Killed programs** (`tests/kill.py`). A program commits without a pause to a file on a real file system,
 and is killed after a fraction of a second, a hundred times a second for twenty seconds. Each time the file
@@ -61,11 +69,11 @@ specification says about each, and has to find the same entries. Then pages of a
 damaged, and both have to go back to the same older commit.
 
 **The protocol** (`tests/protocol_tests.blood`). A model of the commit protocol and of the rule for
-reusing pages, with a reader, commits with two flushes, with one and with none, transactions given up half
-way, and a crash at any point with every subset of unflushed writes. It is small enough to go through all
-of the 645,827 states it can reach. In a second run with 1,145,156 states, a flush fails or the program is
-stopped, and starts again on a system that kept running. Fourteen ways of getting the protocol wrong are
-checked to be caught.
+reusing pages, with a reader, commits with two flushes, with one and with none, deferred commits made
+durable later, transactions given up half way, and a crash at any point with every subset of unflushed
+writes. It is small enough to go through all of the 1,083,466 states it can reach. In a second run with
+1,911,757 states, a flush fails or the program is stopped, and starts again on a system that kept running.
+Fifteen ways of getting the protocol wrong are checked to be caught.
 
 **Platforms and sanitizers.** CI runs the test suite, the reader in Python and the killed programs on Linux
 on x86-64 and arm64 and on macOS on arm64. On Linux on x86-64 it also tries more histories and the broken
@@ -97,8 +105,9 @@ Some of the files are crashed a second time while recovering from the first. A t
 the newest commit record as well, as a failing medium might, and must then open at the commit
 before it.
 
-There are five kinds of histories, and the database is closed and opened again now and then in all of
-them. Short ones are crashed after every single operation. Long ones, in which the free-space log outgrows
+There are five kinds of histories, with pages of 4, 8 and 16 KiB. In all of them the database is closed
+and opened again now and then, deferred commits are made durable later, and transactions are given up after
+they have written something. Short ones are crashed after every single operation. Long ones, in which the free-space log outgrows
 the meta slot and restarts from a checkpoint, are sampled.
 
 ## Do the tests notice?
@@ -122,6 +131,8 @@ a time, in a copy of the repository, and runs the tests that should object:
 | Pages of lost sessions taken for new ones | the test with what a lost session left |
 | A single flush although a place was written twice | the test that does so |
 | A single flush however much was written | the test that counts flushes of large commits |
+| A sync forgets that a transaction was given up after writing | the test that puts back its pages |
+| Large pages of deferred commits checked only once, or not at all | the dropped blocks |
 | Pages expected that were cut off the end of the file | the allocator tests |
 | The file cut shorter than the older record says | power loss, when the newest record is lost too |
 | The checksum bits of references ignored | the lost write test |
@@ -141,6 +152,12 @@ And one mistake was found by reading the code: after a single-flush commit, page
 at the end of the file were missed, and the commit was taken back, even by closing the database and opening
 it again. Random histories hardly ever get there. So the allocator's test now checks for each of its commits
 which pages would be expected, with garbage in all others, and finds this mistake within a few runs.
+
+Two more came out of a review of this code. Neither the model nor the histories had a step that makes
+deferred commits durable without a new one, which let pages of a transaction that was given up pass for
+those of the next. And no test had looked at what a handle reads while the system drops blocks it could not
+write. The model, the histories and the tests for reused pages and dropped blocks have been extended for
+this.
 
 ## What is not covered
 

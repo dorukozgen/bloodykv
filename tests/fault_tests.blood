@@ -41,15 +41,17 @@ priv fn t_fail_history(r: Recorder, seed: u64) needs { std.sys.Fs } fails { Erro
         // Creation failed: nothing was promised, and trying again works.
         .Err(e) => { assert t_failed(r) && (e is .Io { .. } || e is .DiskFull); () }
         .Ok(db) => {
-            let poisoned = false
+            // Whether the handle has stopped writing, the newest commit, and the newest one on the disk.
+            let (poisoned, newest, sure) = (false, 1u64, 1u64)
             for _ in 0u64..10 {
                 let next = world.clone()
                 let before = t_failed(r)
                 match (try t_fail_step(r, db, world, mut next, mut rng)) {
                     .Err(_) => { assert false; break }
-                    .Ok(.Stored { how }) => {
+                    .Ok(.Stored { how, version }) => {
                         world = next
-                        if !(how is .Deferred) { durable = world.clone() }
+                        newest = version
+                        if !(how is .Deferred) { durable = world.clone(); sure = version }
                     }
                     .Ok(.Refused { after }) => {
                         assert !before
@@ -63,8 +65,9 @@ priv fn t_fail_history(r: Recorder, seed: u64) needs { std.sys.Fs } fails { Erro
             }
             let before = t_failed(r)
             match (try Database.close(move db)) {
-                // Closing makes deferred commits durable, unless the handle had stopped writing.
-                .Ok(_) => if !poisoned { durable = world.clone() }
+                // Closing makes deferred commits durable. If the handle had stopped writing it says so.
+                .Ok(_) => { assert !poisoned || newest == sure; if !poisoned { durable = world.clone() } }
+                .Err(.Poisoned) => assert poisoned && newest > sure
                 .Err(e) => {
                     assert !before && t_failed(r)
                     if t_after(e) is .InDoubt { maybe = .Some(world.clone()) }
@@ -88,7 +91,7 @@ priv fn t_fail_history(r: Recorder, seed: u64) needs { std.sys.Fs } fails { Erro
 }
 
 @derive(Copy)
-priv enum T_Step { Stored { how: Durability }, Refused { after: T_After } }
+priv enum T_Step { Stored { how: Durability, version: u64 }, Refused { after: T_After } }
 
 /// One transaction. If it fails, readers must go on seeing the last one that worked.
 priv fn t_fail_step(r: Recorder, db: Database, world: T_World, mut next: T_World, mut rng: std.rand.Rng) -> T_Step needs { std.sys.Fs } fails { Error } {
@@ -104,7 +107,7 @@ priv fn t_fail_step(r: Recorder, db: Database, world: T_World, mut next: T_World
     }
     let how = t_durability(mut rng)
     match (try tx.commit_with(how)) {
-        .Ok(_) => .Stored { how }
+        .Ok(version) => .Stored { how, version }
         .Err(e) => {
             assert t_failed(r)
             t_assert_world(db, world)?

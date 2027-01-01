@@ -37,13 +37,16 @@ priv struct Writer {
     recorded: bool
     /// What was written since the newest durable commit, without what was written ahead of a commit.
     unflushed_bytes: u64
-    /// Whether some place was written twice with the same stamp since then, or the log does not
-    /// say what was written.
+    /// Whether some place may have been written twice with the same stamp since then, or the log does
+    /// not say what was written. A transaction that was given up after it wrote something sets this as
+    /// well, because the next one has the same number. Then only a commit of its own clears it.
     unclear: bool
 }
 
 priv struct State {
     live: Snapshot
+    /// The newest commit on the disk.
+    sure: u64
     readings: Vec<Reading>
     /// Mappings left by finished transactions, newest last.
     idle: Vec<Pages>
@@ -107,7 +110,7 @@ priv fn inner_pages(i: Inner, mut s: State) -> Pages needs { std.sys.Fs } fails 
     let live = s.live
     while (try s.idle.pop_linear()) is .Ok(p) {
         if p.map.len() >= live.page_count * i.page_size && (i.traits.live_maps || p.as_of >= live.txn) {
-            return pages_for(move p, s.seen.share(), live)
+            return pages_for(move p, s.seen.share(), live, s.sure)
         }
         // Too short or too old, and whatever else is idle is older still.
         pages_close(move p)
@@ -119,7 +122,7 @@ priv fn inner_pages(i: Inner, mut s: State) -> Pages needs { std.sys.Fs } fails 
     }
     Pages {
         map, seen: s.seen.share(), page_size: i.page_size, page_count: live.page_count,
-        verify: i.options.verify_reads, as_of: live.txn,
+        verify: i.options.verify_reads, as_of: live.txn, sure: s.sure,
     }
 }
 
@@ -153,10 +156,10 @@ priv fn state_begin_write(i: Inner, mut s: State) -> WriteBegun needs { std.sys.
     }
 }
 
-priv fn pages_for(move p: Pages, move seen: Shared<Seen>, live: Snapshot) -> Pages {
+priv fn pages_for(move p: Pages, move seen: Shared<Seen>, live: Snapshot, sure: u64) -> Pages {
     let Pages { map, seen: old, page_size, verify, as_of, .. } = move p
     old.release()
-    Pages { map, seen, page_size, page_count: live.page_count, verify, as_of }
+    Pages { map, seen, page_size, page_count: live.page_count, verify, as_of, sure }
 }
 
 priv fn state_idle(mut s: State, move p: Pages) {

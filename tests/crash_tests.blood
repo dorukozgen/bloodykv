@@ -11,37 +11,46 @@ priv const DISK_PATH: str = "/disk.bkv"
 /// Commits random transactions to the database in `start` on a recording disk.
 priv fn t_record(start: Vec<u8>, mut h: T_History, mut rng: std.rand.Rng, commits: u64, shape: T_Shape) -> Vec<DiskOp> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let r = t_recorder(DiskFault { at: 0, code: 0 })
-    let dirty = if rng.below(3) == 0 { 30000u64 } else { 67108864 }
+    let sizes: [u64; 4] = [4096, 4096, 8192, 16384]
+    let options = Options {
+        max_dirty_bytes: if rng.below(3) == 0 { 30000 } else { 67108864 }, page_size: sizes[rng.below(4)],
+    }
     provide { std.sys.MemFs, RecordedFs(r) } {
         let placed = start.is_empty() || (try std.sys.Fs.write(DISK_PATH, start)).is_ok()
-        let ran = try t_commits(mut h, mut rng, commits, shape, dirty, r)
+        let ran = try t_commits(mut h, mut rng, commits, shape, options, r)
         assert placed && ran.is_ok()
     }
     t_recorded(move r)
 }
 
 /// Commits random transactions, and now and then closes the database and opens it again.
-priv fn t_commits(mut h: T_History, mut rng: std.rand.Rng, commits: u64, shape: T_Shape, dirty: u64, r: Recorder) needs { std.sys.Fs } fails { Error } {
+priv fn t_commits(mut h: T_History, mut rng: std.rand.Rng, commits: u64, shape: T_Shape, options: Options, r: Recorder) needs { std.sys.Fs } fails { Error } {
     let left = commits
     while left > 0 {
         let some = std.num.min(left, 1 + rng.below(12))
-        t_session(mut h, mut rng, some, shape, dirty, r)?
+        t_session(mut h, mut rng, some, shape, options, r)?
         left -= some
     }
 }
 
-priv fn t_session(mut h: T_History, mut rng: std.rand.Rng, commits: u64, shape: T_Shape, dirty: u64, r: Recorder) needs { std.sys.Fs } fails { Error } {
-    let db = Database.open_with(DISK_PATH, Options { max_dirty_bytes: dirty })?
+priv fn t_session(mut h: T_History, mut rng: std.rand.Rng, commits: u64, shape: T_Shape, options: Options, r: Recorder) needs { std.sys.Fs } fails { Error } {
+    let db = Database.open_with(DISK_PATH, options)?
     defer { let _ = try Database.close(move db) }
     // Closing it made every commit durable, and what it shows now is on the disk.
     assert db.stats()?.version == h.first + h.worlds.len() - 1
     t_promise(r, h.first + h.worlds.len() - 1)
     for _ in 0..commits {
+        let newest = h.first + h.worlds.len() - 1
+        // Neither of these makes a commit of its own, but both make earlier ones durable.
+        if rng.below(12) == 0 { db.sync()?; t_promise(r, newest) }
+        if rng.below(12) == 0 { let tx = db.begin_write()?; assert tx.commit()? == newest; t_promise(r, newest) }
         let next = h.worlds[h.worlds.len() - 1].clone()
         let tx = db.begin_write()?
         let changed = (try t_change(mut tx, mut next, mut rng, shape)).is_ok()
+        // A savepoint writes what has changed so far, whatever becomes of the transaction.
+        if rng.below(5) == 0 { changed = changed && (try tx.savepoint()).is_ok() }
         let how = t_durability(mut rng)
-        if rng.below(8) == 0 { tx.rollback(); continue }
+        if rng.below(6) == 0 { tx.rollback(); continue }
         let version = tx.commit_with(how)?
         assert changed
         if version == h.first + h.worlds.len() { h.worlds.push(next) }
@@ -77,10 +86,10 @@ priv fn t_recover(file: Vec<u8>, promised: u64, h: T_History, seed: u64) -> u64 
 /// Destroys the newer of two good commit records, as a failing medium might, and answers the
 /// version the other one holds; `.None` if the file does not have two.
 priv fn t_lose_newest(mut file: Vec<u8>) -> Option<u64> {
-    if file.len() < 8192 { return .None }
     let .Valid { meta: a } = meta_decode(file, 0) else { return .None }
-    let .Valid { meta: b } = meta_decode(file.view_of()[4096..], 1) else { return .None }
-    let at = (if a.txn > b.txn { 0 } else { 4096 }) + META_AT_CHECKSUM
+    if file.len() < 2 * a.page_size { return .None }
+    let .Valid { meta: b } = meta_decode(file.view_of()[a.page_size..], 1) else { return .None }
+    let at = (if a.txn > b.txn { 0 } else { a.page_size }) + META_AT_CHECKSUM
     file[at] = file[at] ^ 0x5a
     .Some(std.num.min(a.txn, b.txn))
 }
@@ -216,7 +225,7 @@ priv fn t_fail_restart_crash(at: u64, seed: u64) -> bool needs { std.sys.Fs } fa
             // The disk is fine again, or never failed.
             r.inner.with_mutex { mut log => log.fault.at = 0 }
             t_restart(mut h, doubtful, r)?
-            t_commits(mut h, mut rng, 4, shape, 67108864, r)?
+            t_commits(mut h, mut rng, 4, shape, Options {}, r)?
         }
         assert ran.is_ok()
     }

@@ -343,21 +343,21 @@ priv fn space_apply(mut s: Space, move plan: SpacePlan, txn: u64, durable: u64) 
 priv fn space_load(file: [u8], m: Meta, settled: u64) -> (Space, Vec<Outgoing>) fails { Error } {
     if m.log_pages >= m.page_count || m.base_pages > m.log_pages { fail corrupt(0, .Space) }
     let chain: Vec<u64> = []
+    let pages: Vec<Vec<u8>> = []
     let r = m.log_head
     while r != NO_REF {
         if chain.len() == m.log_pages { fail corrupt(ref_number(r), .Space) }
-        let p = image_page(file, m.page_size, m.page_count, r)?
+        let p = image_copy(file, m.page_size, m.page_count, r)?
         if page_kind(p) != KIND_SPACE || u16_at(p, AT_COUNT) > m.page_size - PAGE_HEADER { fail corrupt(ref_number(r), .Kind) }
         chain.push(r)
         r = page_link(p)
+        pages.push(p)
     }
     if chain.len() != m.log_pages { fail corrupt(0, .Space) }
     chain.reverse()
+    pages.reverse()
     let stream = std.bytes.Bytes.new()
-    for c in chain {
-        let p = image_page(file, m.page_size, m.page_count, c)?
-        stream.push_bytes(p[PAGE_HEADER..PAGE_HEADER + u16_at(p, AT_COUNT)])
-    }
+    for p in pages { stream.push_bytes(p.view_of()[PAGE_HEADER..PAGE_HEADER + u16_at(p, AT_COUNT)]) }
     stream.push_bytes(m.tail.view_of())
     let replay = replay_new(settled, m.unflushed)
     if !replay_stream(mut replay, stream) || replay.txn != m.txn || replay.page_count != m.page_count {

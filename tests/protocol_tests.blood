@@ -1,6 +1,7 @@
 /// The commit protocol and the rule for reusing pages, as a model small enough to visit every
-/// state it can reach: commits with two flushes, with one and with none, a transaction given up half
-/// way, a reader that stays as long as it likes, and a crash between any two steps, twice in a row.
+/// state it can reach: commits with two flushes, with one and with none, deferred commits made durable
+/// later, a transaction given up half way, a reader that stays as long as it likes, and a crash between
+/// any two steps, twice in a row.
 /// In a second run any one flush fails, and the program starts again on a system that goes on showing
 /// what it never wrote.
 ///
@@ -47,6 +48,8 @@ priv enum Mistake {
     Unrecorded
     /// A single flush is used although a transaction with the same number was given up.
     ForgetGivenUp
+    /// The same, if deferred commits were made durable in between.
+    ForgetGivenUpBySync
     /// Opening flushes the file, but writes nothing again.
     TrustMemory
     /// Opening writes the record again, but not the pages that were flushed along with it.
@@ -109,12 +112,16 @@ priv struct Disk {
     unclear: bool
     reader: u8
     phase: Phase
+    /// Whether the record being written is that of the newest deferred commit, and not of a new one.
+    syncing: bool
 }
 
 @derive(Copy)
 priv enum Act {
     Write { how: How }
     GiveUp
+    /// Makes the deferred commits durable.
+    Sync { how: How }
     Advance
     BeginRead
     EndRead
@@ -152,9 +159,15 @@ priv fn model_start(m: Protocol) -> Disk {
         from: [0; 7], slot: [first, second], slot_safe: [first, second],
         place: [NOWHERE, 0, 1, NOWHERE, NOWHERE, NOWHERE, NOWHERE], holds: [0, 1, 2, 0, 0, 0, 0],
         next_slot: 0, live: 2, durable: 2, settled: 1, promised: 2, session: 1, recorded: false, unclear: false,
-        reader: 0, phase: .Idle,
+        reader: 0, phase: .Idle, syncing: false,
     }
 }
+
+/// Whether the next step is a flush that the engine waits for.
+priv fn model_is_flushing(s: Disk) -> bool { s.phase is .Written { how: .Twice } || s.phase is .Recorded }
+
+/// The commit whose record is written next.
+priv fn model_target(s: Disk) -> u8 { if s.syncing { s.live } else { s.live + 1 } }
 
 /// Whether the page in place `p` may be overwritten: it is part of the snapshots from `from` up to
 /// the commit that retired it, and none of those may be needed. The engine decides this in
@@ -200,7 +213,7 @@ priv fn model_step(m: Protocol, s: Disk, a: Act) -> Option<Disk> {
             return .None
         }
         .GiveUp => {
-            if !(s.phase is .Written { .. }) { return .None }
+            if !(s.phase is .Written { .. }) || s.syncing { return .None }
             let t = (s.live + 1).to_u64()
             let p = s.place[t].to_u64()
             n.page[p] = s.page[p] | JUNK
@@ -209,6 +222,12 @@ priv fn model_step(m: Protocol, s: Disk, a: Act) -> Option<Disk> {
             n.holds[t] = 0
             n.unclear = true
             n.phase = .Idle
+        }
+        .Sync { how } => {
+            let skip = how == .Once && !model_may_skip(m, s)
+            if s.phase != .Idle || s.durable >= s.live || how == .Never || skip { return .None }
+            n.syncing = true
+            n.phase = .Written { how }
         }
         .Advance => match s.phase {
             .Idle | .Stopped => return .None
@@ -230,11 +249,17 @@ priv fn model_step(m: Protocol, s: Disk, a: Act) -> Option<Disk> {
                 if m.mistake != .NoFlush { model_flush(mut n) }
                 n.next_slot = 1 - s.next_slot
                 n.settled = s.durable
-                n.durable = s.live + 1
-                n.promised = s.live + 1
+                n.durable = model_target(s)
+                n.promised = n.durable
                 n.recorded = true
-                n.unclear = false
-                model_publish(m, mut n, s.durable)
+                if s.syncing {
+                    if m.mistake == .ForgetGivenUpBySync { n.unclear = false }
+                    n.syncing = false
+                    n.phase = .Idle
+                } else {
+                    n.unclear = false
+                    model_publish(m, mut n, s.durable)
+                }
             }
         }
         .BeginRead => {
@@ -248,7 +273,7 @@ priv fn model_step(m: Protocol, s: Disk, a: Act) -> Option<Disk> {
             return model_reopen(m, s, model_lose(s, way))
         }
         .Fail { way } => {
-            if !s.may_fail || !(s.phase is .Written { how: .Twice } || s.phase is .Recorded) { return .None }
+            if !s.may_fail || !model_is_flushing(s) { return .None }
             let l = model_lose(s, way)
             n.page_safe = l.page
             n.slot_safe = l.slot
@@ -300,9 +325,9 @@ priv fn model_restart(m: Protocol, s: Disk) -> Option<Disk> {
 
 priv fn model_record(m: Protocol, mut n: Disk, unflushed: u8) {
     let at = if m.mistake == .WrongSlot { 1 - n.next_slot } else { n.next_slot }
-    let t = (n.live + 1).to_u64()
+    let t = model_target(n).to_u64()
     n.slot[at.to_u64()] = Record {
-        commit: n.live + 1, session: n.session, unflushed,
+        commit: model_target(n), session: n.session, unflushed,
         place: [n.place[t], n.place[t - 1]], holds: [n.holds[t], n.holds[t - 1]],
     }
     n.lost_slots &= ~bit(at.to_u64())
@@ -384,7 +409,7 @@ priv fn model_reopen(m: Protocol, s: Disk, l: Left) -> Option<Disk> {
         page: l.page, page_safe: l.page, between: [0; 7], slot: l.slot, slot_safe: l.slot,
         next_slot: (1 - at).to_u8(), live: r.commit, durable: r.commit,
         settled: if other == 0 || other > r.commit { r.commit } else { other },
-        session: r.session + 1, recorded: false, unclear: false, reader: 0, phase: .Opening, ..s
+        session: r.session + 1, recorded: false, unclear: false, reader: 0, phase: .Opening, syncing: false, ..s
     }
     if n.settled == r.commit && m.mistake != .LeaveSlot { n.slot[1 - at] = r }
     // The free-space log of the commit says where every page stands.
@@ -410,12 +435,21 @@ priv fn model_crashes(s: Disk) -> Vec<Way> {
     }
     let ends: [u8; 2] = [1, 1]
     for i in 0u64..2 { if s.slot[i] != s.slot_safe[i] && (s.lost_slots & bit(i)) == 0 { ends[i] = 3 } }
-    for newest in 0u8..128 {
-        if (newest & ~loose) != 0 { continue }
-        for between in 0u8..(if twice == 0 { 1 } else { 128 }) {
-            if (between & ~twice) != 0 || (between & newest) != 0 { continue }
+    for newest in subsets(loose) {
+        for between in subsets(twice & ~newest) {
             for a in 0..ends[0] { for b in 0..ends[1] { out.push(Way { newest, between, slots: [a, b] }) } }
         }
+    }
+    out
+}
+
+/// Every set of bits out of `all`.
+priv fn subsets(all: u8) -> Vec<u8> {
+    let out: Vec<u8> = [all]
+    let some = all
+    while some != 0 {
+        some = (some - 1) & all
+        out.push(some)
     }
     out
 }
@@ -424,16 +458,19 @@ impl verify.Model<Disk, Act> for Protocol {
     fn init(m: Self, mut out: Vec<Disk>) { out.push(model_start(m)) }
 
     fn actions(m: Self, s: Disk, mut out: Vec<Act>) {
-        for how in [How.Twice, .Once, .Never] { out.push(.Write { how }) }
+        for how in [How.Twice, .Once, .Never] { out.push(.Write { how }); out.push(.Sync { how }) }
         out.push(.GiveUp)
         out.push(.Advance)
         out.push(.BeginRead)
         out.push(.EndRead)
-        for way in model_crashes(s) { out.push(if m.failing { .Fail { way } } else { .Crash { way } }) }
-        if !m.failing { return }
+        if !m.failing {
+            if s.session < MODEL_SESSIONS { for way in model_crashes(s) { out.push(.Crash { way }) } }
+            return
+        }
+        if s.may_fail && model_is_flushing(s) { for way in model_crashes(s) { out.push(.Fail { way }) } }
         out.push(.Restart)
-        for page in 0u8..7 { out.push(.Forget { page }) }
-        for slot in 0u8..2 { out.push(.ForgetSlot { slot }) }
+        for page in 0u8..7 { if (s.lost & bit(page.to_u64())) != 0 { out.push(.Forget { page }) } }
+        for slot in 0u8..2 { if (s.lost_slots & bit(slot.to_u64())) != 0 { out.push(.ForgetSlot { slot }) } }
     }
 
     fn step(m: Self, s: Disk, a: Act) -> Option<Disk> { model_step(m, s, a) }
@@ -472,21 +509,24 @@ priv fn model_run(mistake: Mistake, failing: bool) -> verify.Proof<Act> {
     found.verdict
 }
 
+@timeout(ms: 180_000)
 test "the commit protocol is safe in every reachable state" {
     let proof = model_run(.None, false)
     assert proof is .Proved { stats: .Graph { states, edges, .. } } && states > 500000 && edges > states
 }
 
+@timeout(ms: 180_000)
 test "the commit protocol is safe when a flush fails and the program starts again" {
     let proof = model_run(.None, true)
     assert proof is .Proved { stats: .Graph { states, edges, .. } } && states > 1000000 && edges > states
 }
 
+@timeout(ms: 180_000)
 test "every mistake in the commit protocol is caught" {
     let caught: u64 = 0
     for m in [
         Mistake.NoBarrier, .NoFlush, .ForgetOlderSlot, .ForgetReader, .ForgetDeferred, .ForgetReaderOfDeferred,
-        .WrongSlot, .SkipCheck, .ForgetSession, .Unrecorded, .ForgetGivenUp,
+        .WrongSlot, .SkipCheck, .ForgetSession, .Unrecorded, .ForgetGivenUp, .ForgetGivenUpBySync,
     ] {
         assert model_run(m, false) is .Violated { .. }
         caught += 1
@@ -496,5 +536,5 @@ test "every mistake in the commit protocol is caught" {
         assert model_run(m, true) is .Violated { .. }
         caught += 1
     }
-    assert caught == 14
+    assert caught == 15
 }

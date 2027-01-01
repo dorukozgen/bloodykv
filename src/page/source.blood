@@ -22,6 +22,16 @@ priv fn image_page(file: [u8], page_size: u64, page_count: u64, r: u64) -> [u8] 
     p
 }
 
+/// A copy of the page `r` refers to. The copy is what was checked, whatever the file shows next.
+priv fn image_copy(file: [u8], page_size: u64, page_count: u64, r: u64) -> Vec<u8> fails { Error } {
+    let number = ref_number(r)
+    if !ref_in_file(r, page_count) { fail corrupt(number, .Reference) }
+    if file.len() < (number + 1) * page_size { fail corrupt(number, .Truncated) }
+    let p = page_slice(file, page_size, r).to_vec()
+    if !page_is_intact(p, r) { fail corrupt(number, .Checksum) }
+    p
+}
+
 /// The bytes of the page `r` refers to, which must be one that was found to be in the file.
 @inline(always)
 priv fn page_slice(file: [u8], page_size: u64, r: u64) -> [u8] {

@@ -3,7 +3,7 @@ namespace bloodykv
 priv fn t_pages(image: Vec<u8>, page_size: u64, page_count: u64) -> Pages {
     Pages {
         map: std.ReadMap.from_vec(image), seen: Shared.new(seen_new(page_count)),
-        page_size, page_count, verify: .FirstUse, as_of: 0,
+        page_size, page_count, verify: .FirstUse, as_of: 0, sure: 0,
     }
 }
 
