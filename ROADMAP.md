@@ -71,7 +71,7 @@ lose or damage data stops everything else.
 ## Phase 7: ecosystem
 
 - [x] A C interface with opaque handles and explicit ownership: [docs/c.md](docs/c.md). A C program
-      calls every function, and uses it wrongly in every way we could think of, also under sanitizers.
+      calls every function, rightly and wrongly, on several threads and under sanitizers.
 - [ ] Ranges for C that are as fast as the engine's. Each step looks for its place again today, and takes
       about seven times as long.
 - [ ] Bindings for other languages on top of it.

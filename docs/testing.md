@@ -78,9 +78,9 @@ Fifteen ways of getting the protocol wrong are checked to be caught.
 
 **The C interface** (`bindings/c/test.c`). A C program calls every function, with the static and with the
 shared library. Ranges are compared with a sorted list, from both ends, for random bounds and prefixes. The
-program also does everything wrong that a program in C can: it uses handles that are closed, made up or of
-another kind, closes databases that are in use, passes NULL and buffers that are too small or overlap, and uses
-one transaction on several threads. It opens as many transactions as there can be. On Linux it also lets the disk
+program also makes the mistakes that programs in C make: it uses handles that are closed, made up or of another
+kind, closes databases that are in use, passes NULL and buffers that are too small or overlap, and uses one
+transaction on several threads. It opens as many transactions as there can be. On Linux it also lets the disk
 be full, lets flushes fail, and runs out of memory. Every time the answer has to be the right one, and what was
 open before has to go on working. At the end comes a storm: a million calls on four threads, in any order and with
 handles that may be good or not, after which every file has to be free again. The example in [c.md](c.md) is

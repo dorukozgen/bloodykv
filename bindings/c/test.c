@@ -1,4 +1,4 @@
-/* Puts the C interface through all it can do, and through all that a C program can do wrong with it.
+/* Puts the C interface through all it can do, and through the mistakes that programs in C make.
 
    Usage: test DIRECTORY, which has to be empty. tests/c.py compiles and runs it. */
 #include "bloodykv.h"
