@@ -10,7 +10,7 @@ priv fn t_pages(image: Vec<u8>, page_size: u64, page_count: u64) -> Pages {
 priv fn t_work(page_size: u64) -> Work {
     let space = space_new()
     let claims = claims_new(space)
-    Work { txn: 1, base: t_pages([], page_size, FIRST_PAGE), frames: frames_new(page_size), space, claims, path: [] }
+    Work { txn: 1, durable: 0, base: t_pages([], page_size, FIRST_PAGE), frames: frames_new(page_size), space, claims, path: [] }
 }
 
 priv fn t_work_close(move w: Work) { let Work { base, .. } = move w; pages_close(move base) }
@@ -32,9 +32,10 @@ priv fn t_commit(mut w: Work, mut t: Tree, mut image: Vec<u8>) fails { Error } {
         let _ = std.slice.copy_bytes(mut image.slice_mut(number * ps, (number + 1) * ps), page)
     }
     while image.len() < plan.page_count * ps { image.push(0) }
-    space_apply(mut w.space, move plan, w.txn)?
+    space_apply(mut w.space, move plan, w.txn, w.durable)?
+    w.durable = w.txn
     w.txn += 1
-    space_reclaim(mut w.space, if w.txn > 2 { w.txn - 2 } else { 0 })?
+    space_reclaim(mut w.space, [w.durable, w.durable - 1])?
     w.claims = claims_new(w.space)
     let old = std.mem.replace(mut w.base, move t_pages(image, ps, w.space.page_count))
     pages_close(move old)
@@ -46,7 +47,7 @@ priv fn t_audit(w: Work, t: Tree) -> Census fails { Error } {
     let c = tree_census(w, t, mut claimed)?
     if w.frames.bytes == 0 {
         for r in w.space.chain { assert pageset_add(mut claimed, Run { start: ref_number(r), len: 1 }) }
-        for run in space_unreferenced(w.space, [], w.space.page_count)? { assert pageset_add(mut claimed, run) }
+        for run in space_unreferenced(w.space, claims_new(w.space), w.space.page_count)? { assert pageset_add(mut claimed, run) }
         // Mid-transaction: replaced already, but still part of the committed tree.
         for run in w.claims.retired { assert pageset_add(mut claimed, run) }
         assert claimed.count + FIRST_PAGE == w.space.page_count

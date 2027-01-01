@@ -36,15 +36,27 @@ MUTANTS = {
     ),
     "pages reused one commit too early": (
         "src/database/state.blood",
-        "std.num.min(writer.settled, oldest_reading(s) ?? writer.settled)",
-        "std.num.min(writer.durable, oldest_reading(s) ?? writer.durable)",
+        "            needed.push(writer.settled)\n",
+        "",
         "power loss",
     ),
     "pages reused under a reader": (
         "src/database/state.blood",
-        "std.num.min(writer.settled, oldest_reading(s) ?? writer.settled)",
-        "writer.settled",
+        "            for r in s.readings { needed.push(r.txn) }\n",
+        "",
         "a reader keeps its snapshot",
+    ),
+    "pages of deferred commits reused under a reader": (
+        "src/space/space.blood",
+        "if kept >= YOUNG_LOOK || batch_is_needed(batch, needed) {",
+        "if kept >= YOUNG_LOOK && batch_is_needed(batch, needed) {",
+        "a reader keeps the snapshot of a deferred commit",
+    ),
+    "pages on disk taken for pages of deferred commits": (
+        "src/tx/work.blood",
+        "written_by > w.durable",
+        "written_by > 0",
+        "power loss",
     ),
     "checksum bits of references ignored": (
         "src/page/format.blood",

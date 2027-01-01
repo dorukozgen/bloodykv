@@ -114,7 +114,7 @@ priv fn tx_verify(tx: WriteTx) -> Report fails { Error } {
     for r in space.chain {
         if !pageset_add(mut claimed, Run { start: ref_number(r), len: 1 }) { fail corrupt(ref_number(r), .Space) }
     }
-    let unused = space_unreferenced(space, [], space.page_count)?
+    let unused = space_unreferenced(space, claims_new(space), space.page_count)?
     for run in unused {
         if !pageset_add(mut claimed, run) { fail corrupt(run.start, .Space) }
     }

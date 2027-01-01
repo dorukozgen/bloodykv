@@ -1,0 +1,7 @@
+/// `bloodykv_bench`: the BloodyKV side of the benchmark suite. See benchmarks/README.md.
+Package {
+    name: "bloodykv_bench"
+    src: "."
+    entry: "bloodykv_bench.main"
+    deps: [Dep { name: "bloodykv", caps: [.Fs] }]
+}

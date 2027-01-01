@@ -11,7 +11,7 @@ lose or damage data stops everything else.
 | [3. Transactions and durability](#phase-3-transactions-and-durability) | done |
 | [4. Snapshots and concurrency](#phase-4-snapshots-and-concurrency) | done |
 | [5. Developer experience](#phase-5-developer-experience) | in progress |
-| [6. Performance](#phase-6-performance) | planned |
+| [6. Performance](#phase-6-performance) | in progress |
 | [7. Ecosystem](#phase-7-ecosystem) | planned |
 | [Production readiness](#production-readiness) | planned |
 
@@ -57,8 +57,8 @@ lose or damage data stops everything else.
 
 ## Phase 6: performance
 
-- [ ] A benchmark suite that runs the same workloads on other engines:
-      `benchmarks/README.md`.
+- [x] A benchmark suite that runs the same workloads on other engines:
+      [benchmarks/README.md](benchmarks/README.md).
 - [ ] Commits with a single flush, as an option. Recovery would check the pages the newest commit
       wrote, which the free-space log lists.
 - [ ] Loading sorted data straight into full pages.

@@ -189,12 +189,14 @@ A reader must reject a log that contradicts itself: one that takes a page that
 is not unreferenced, retires or frees one that is, or names a page outside the
 file.
 
-**Reuse.** A page that commit `T` retired is still part of every snapshot before
-`T`. A writer may reuse it only when no snapshot older than `T` is needed any
-more, and both meta slots count as needed. With commit `P` in the older slot,
-that means `T <= P`, and the same for the oldest snapshot anyone is reading.
-Entries of a base with number `B` say only that the pages were retired by `B` at
-the latest, so they are treated as retired by `B`.
+**Reuse.** A page that commit `T` retired is still part of the snapshots from the
+commit that wrote it up to `T - 1`. A writer may reuse it only when none of those
+is needed any more. The snapshots in both meta slots count as needed, and so does
+every snapshot someone is reading. The log does not say when a page was written,
+so a program that reads it back has to assume that every snapshot before `T` has
+the page: with commit `P` in the older slot, it may be reused if `T <= P`. Entries
+of a base with number `B` say only that the pages were retired by `B` at the
+latest, so they are treated as retired by `B`.
 
 ## Creating, opening and committing
 

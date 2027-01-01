@@ -8,7 +8,7 @@ priv fn t_clone_set(s: PageSet) -> PageSet {
 }
 
 /// Free and pending pages together: everything the newest snapshot does not refer to.
-priv fn t_unreferenced(s: Space) -> Vec<Run> fails { Error } { space_unreferenced(s, [], s.page_count)? }
+priv fn t_unreferenced(s: Space) -> Vec<Run> fails { Error } { space_unreferenced(s, claims_new(s), s.page_count)? }
 
 priv fn t_random_run(mut rng: std.rand.Rng, s: PageSet) -> Option<Run> {
     if s.count == 0 { return .None }
@@ -16,6 +16,13 @@ priv fn t_random_run(mut rng: std.rand.Rng, s: PageSet) -> Option<Run> {
     let r = runs[rng.below(runs.len())]
     let skip = rng.below(r.len)
     .Some(Run { start: r.start + skip, len: 1 + rng.below(std.num.min(4, r.len - skip)) })
+}
+
+/// Lets go of a run page by page, the way a transaction does, by the age of what each page holds.
+priv fn t_retire(mut c: Claims, run: Run, written: [u64], durable: u64) {
+    for p in run.start..run.start + run.len {
+        if written[p] > durable { claims_retire_young(mut c, p, 1) } else { claims_retire(mut c, p, 1) }
+    }
 }
 
 test "the allocator never reuses a page a snapshot still needs, and its log replays exactly" (seed: u64) {
@@ -26,16 +33,17 @@ test "the allocator never reuses a page a snapshot still needs, and its log repl
     let space = space_new()
     let image: Vec<u8> = Vec.filled(2 * page_size, 0)
     let used = pageset_new()
+    // Which transaction wrote each page.
+    let written: Vec<u64> = Vec.filled(20000, 0)
     let snapshots: Vec<T_Snapshot> = [T_Snapshot { txn: 0, used: pageset_new() }]
-    let txn: u64 = 0
-    let settled: u64 = 0
+    let (txn, durable, settled) = (0u64, 0u64, 0u64)
     let reader: Option<u64> = .None
-    let restarts: u64 = 0
-    for _ in 0u64..400 {
+    let (restarts, deferred) = (0u64, 0u64)
+    for _ in 0u64..500 {
         let next = txn + 1
-        let horizon = std.num.min(settled, reader ?? settled)
-        space_reclaim(mut space, horizon)?
-        snapshots.retain { s => s.txn >= horizon }
+        let needed: Vec<u64> = [settled, durable, reader ?? durable]
+        space_reclaim(mut space, needed)?
+        snapshots.retain { s => s.txn == txn || needed.contains(s.txn) }
         let before = t_unreferenced(space)?
         let before_free = space.free.count
         let claims = claims_new(space)
@@ -52,7 +60,7 @@ test "the allocator never reuses a page a snapshot still needs, and its log repl
                 3 => if t_random_run(mut rng, used) is .Some(run) {
                     if pageset_remove(mut used, run) {
                         assert pageset_remove(mut now, run)
-                        claims_retire(mut claims, run.start, run.len)
+                        t_retire(mut claims, run, written, durable)
                     }
                 }
                 _ => if t_random_run(mut rng, mine) is .Some(run) {
@@ -80,37 +88,59 @@ test "the allocator never reuses a page a snapshot still needs, and its log repl
                 let _ = std.slice.copy_bytes(mut image.slice_mut(number * page_size, (number + 1) * page_size), page)
             }
             while image.len() < plan.page_count * page_size { image.push(0) }
-            space_apply(mut space, move plan, next)?
-            let loaded = space_load(image, meta, txn)?
-            assert t_unreferenced(loaded)? == t_unreferenced(space)? && loaded.page_count == space.page_count
-            for batch in loaded.pending { assert batch.txn > txn }
+            space_apply(mut space, move plan, next, durable)?
+            for run in pageset_runs(mine) { for p in run.start..run.start + run.len { written[p] = next } }
             used = now
             for r in space.chain { assert !pageset_has(used, ref_number(r)) }
             snapshots.push(T_Snapshot { txn: next, used: t_clone_set(used) })
-            settled = txn
             txn = next
+            if rng.below(3) == 0 {
+                deferred += 1
+            } else {
+                let loaded = space_load(image, meta, durable)?
+                assert t_unreferenced(loaded)? == t_unreferenced(space)? && loaded.page_count == space.page_count
+                assert loaded.pending_pages == runs_pages(t_unreferenced(loaded)?) - loaded.free.count
+                for batch in loaded.pending { assert batch.txn > durable }
+                // What a reopened database calls free is in neither snapshot a crash could bring back.
+                for s in snapshots {
+                    if s.txn == durable { for run in pageset_runs(s.used) { for p in run.start..run.start + run.len { assert !pageset_has(loaded.free, p) } } }
+                }
+                settled = durable
+                durable = next
+            }
             if rng.below(8) == 0 { reader = if reader.is_some() { .None } else { .Some(txn) } }
         }
         // Every page is accounted for exactly once.
         assert runs_pages(t_unreferenced(space)?) + snapshots[snapshots.len() - 1].used.count
             + space.chain.len() + FIRST_PAGE == space.page_count
+        assert space.pending_pages + space.free.count == runs_pages(t_unreferenced(space)?)
     }
-    assert restarts > 2
+    assert restarts > 2 && deferred > 20
 }
 
-test "updating the same pages forever does not grow the file" {
+/// Rewrites the same ten pages again and again. Answers how many pages that took.
+priv fn t_same_pages(rounds: u64, all_deferred: bool) -> u64 fails { Error } {
     let space = space_new()
     let held: Vec<u64> = []
-    for txn in 1u64..500 {
-        space_reclaim(mut space, if txn > 2 { txn - 2 } else { 0 })?
+    let (durable, settled) = (0u64, 0u64)
+    for txn in 1..rounds {
+        space_reclaim(mut space, [settled, durable])?
         let claims = claims_new(space)
-        for p in held { claims_retire(mut claims, p, 1) }
+        for p in held {
+            if all_deferred { claims_retire_young(mut claims, p, 1) } else { claims_retire(mut claims, p, 1) }
+        }
         held.clear()
         for _ in 0u64..10 { held.push(space_take(mut space, mut claims, 1)?) }
         let plan = space_plan(mut space, mut claims, txn, 4096, meta_tail_room(4096))?
-        space_apply(mut space, move plan, txn)?
+        space_apply(mut space, move plan, txn, durable)?
+        if !all_deferred { settled = durable; durable = txn }
     }
-    assert space.page_count < 2 + 10 * 4 + 12
+    space.page_count
+}
+
+test "updating the same pages forever does not grow the file" {
+    assert t_same_pages(500, false)? < 2 + 10 * 4 + 12
+    assert t_same_pages(500, true)? < 2 + 10 * 3 + 12
 }
 
 test "a log that contradicts itself is refused" {

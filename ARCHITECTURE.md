@@ -192,6 +192,12 @@ costs one commit and not the database.
 A new reader always starts at the newest snapshot, which is never older than the
 limit the writer worked out, so there is no race between the two.
 
+**Deferred commits** get a shortcut. A page written by one and retired by another,
+with no durable commit in between, is in no snapshot that either meta slot will ever
+describe. Only a reader that began between the two can have it, and if there is
+none, the page is free at once. Without this, a program that defers all its commits
+would see its file grow until the next durable one.
+
 **Making it durable.** The state of the allocator is a log: each commit appends
 which pages it took and which it retired. The end of that log lives inside the
 meta slot, so a small commit records its page traffic without writing a page for

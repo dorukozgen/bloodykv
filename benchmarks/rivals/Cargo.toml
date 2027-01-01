@@ -1,0 +1,19 @@
+[package]
+name = "rivals"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "The other engines' side of the BloodyKV benchmark suite"
+
+[dependencies]
+redb = "5"
+heed = { version = "0.22", default-features = false }
+rusqlite = { version = "0.44", features = ["bundled"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+# Blood keeps its overflow checks in release builds, so the others keep theirs.
+overflow-checks = true
+debug = 1

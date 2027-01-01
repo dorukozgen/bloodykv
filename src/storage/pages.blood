@@ -71,11 +71,14 @@ impl PageSource for Pages {
     fn node(s: Self, r: u64) -> [u8] fails { Error } {
         let number = ref_number(r)
         if pages_known(s, number) {
-            let p = s.map.view_of()[number * s.page_size..(number + 1) * s.page_size]
+            let p = page_slice(s.map.view_of(), s.page_size, r)
             if page_answers_to(p, r) { return p }
         }
         pages_check_node(s, r)?
     }
+
+    @inline
+    fn again(s: Self, r: u64) -> [u8] { page_slice(s.map.view_of(), s.page_size, r) }
 
     fn long(s: Self, head: u64, len: u64) -> [u8] fails { Error } {
         let number = ref_number(head)

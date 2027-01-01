@@ -1,0 +1,94 @@
+/// The cost of single operations that need no disk, for working on them:
+/// `blood run --release bloodykv_bench.small.main -- DIR`.
+namespace bloodykv_bench.small
+
+/// The fastest of five runs, in tenths of a nanosecond for each of `n` operations.
+priv fn best(n: u64, work: () -> u64 from { work } fails E) -> u64 fails E {
+    let least = std.u64.MAX
+    for _ in 0u64..5 {
+        let t0 = std.perf.now_ns()
+        let _ = work()?.black_box()
+        least = std.num.min(least, std.perf.now_ns() - t0)
+    }
+    least * 10 / n
+}
+
+priv fn show(name: str, tenths: u64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$name: ${tenths / 10}.${tenths % 10} ns")
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let n: u64 = 200_000
+    let scans: u64 = 20_000
+    let r = try {
+        let db = bloodykv.Database.open(std.path.join(std.os.args()[0], "small.bkv"))?
+        defer { let _ = try bloodykv.Database.close(move db) }
+        bloodykv_bench.load(db, "random", n, true)?
+        db.read { mut tx =>
+            let t = tx.open_table("random")?
+            let k: [u8; 16] = [0; 16]
+            let all = best(n) {
+                let sum: u64 = 0
+                let r = tx.iter(t)?
+                while r.next()? is .Some(e) { sum += e.key[0].to_u64() + e.value[0].to_u64() }
+                sum
+            }?
+            show("entry of a full scan", all)
+            let ten = best(scans) {
+                let sum: u64 = 0
+                for i in 0..scans {
+                    bloodykv_bench.key_of(bloodykv_bench.mix(i) % n, mut k)
+                    let r = tx.range(t, .Included { key: k }, .Unbounded)?
+                    for _ in 0u64..10 { if r.next()? is .Some(e) { sum += e.value[0].to_u64() } }
+                }
+                sum
+            }?
+            show("range of 10 entries", ten)
+            let prefix = best(scans) {
+                let sum: u64 = 0
+                for i in 0..scans {
+                    bloodykv_bench.key_of(bloodykv_bench.mix(i) % n, mut k)
+                    let r = tx.prefix(t, k[..2])?
+                    while r.next()? is .Some(e) { sum += e.value[0].to_u64() }
+                }
+                sum
+            }?
+            show("prefix of about 3 entries", prefix)
+            let get = best(n) {
+                let sum: u64 = 0
+                for i in 0..n {
+                    bloodykv_bench.key_of(bloodykv_bench.mix(i) % n, mut k)
+                    if tx.get(t, k)? is .Some(v) { sum += v[0].to_u64() }
+                }
+                sum
+            }?
+            show("lookup", get)
+        }?
+
+        let begin = best(scans) {
+            for _ in 0..scans { let tx = db.begin_read()?; tx.close() }
+            0u64
+        }?
+        show("begin and close a read transaction", begin)
+        let empty = best(scans) {
+            for _ in 0..scans { let tx = db.begin_write()?; let _ = tx.commit_with(.Deferred)? }
+            0u64
+        }?
+        show("begin and commit an empty write transaction", empty)
+        let k: [u8; 16] = [0; 16]
+        let v: [u8; 100] = [0; 100]
+        let at: u64 = 0
+        let deferred = best(scans) {
+            for _ in 0..scans {
+                at += 1
+                bloodykv_bench.key_of(bloodykv_bench.mix(at) % n, mut k)
+                let tx = db.begin_write()?
+                let put = try { let t = tx.open_table("random")?; tx.insert(t, k, v)? }
+                if put.is_err() { tx.rollback() } else { let _ = tx.commit_with(.Deferred)? }
+            }
+            0u64
+        }?
+        show("update one entry in a deferred commit", deferred)
+    }
+    if r is .Err(e) { std.sys.Stdio.eprintln("$e"); 1 } else { 0 }
+}

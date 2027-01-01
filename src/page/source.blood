@@ -6,6 +6,8 @@ namespace bloodykv
 priv trait PageSource {
     /// The node `r` refers to, checked well enough that walking it cannot leave its bounds.
     fn node(s: Self, r: u64) -> [u8] from { s } fails { Error };
+    /// The same node once more, for a caller that has been given it by `node` before.
+    fn again(s: Self, r: u64) -> [u8] from { s };
     /// The `len` bytes of the long value whose pages start at `head`.
     fn long(s: Self, head: u64, len: u64) -> [u8] from { s } fails { Error };
 }
@@ -18,6 +20,13 @@ priv fn image_page(file: [u8], page_size: u64, page_count: u64, r: u64) -> [u8] 
     let p = file[number * page_size..(number + 1) * page_size]
     if !page_is_intact(p, r) { fail corrupt(number, .Checksum) }
     p
+}
+
+/// The bytes of the page `r` refers to, which must be one that was found to be in the file.
+@inline(always)
+priv fn page_slice(file: [u8], page_size: u64, r: u64) -> [u8] {
+    let at = ref_number(r) * page_size
+    file[at..at + page_size]
 }
 
 priv fn image_node(file: [u8], page_size: u64, page_count: u64, r: u64) -> [u8] fails { Error } {
@@ -49,6 +58,7 @@ priv struct Image { file: [u8], page_size: u64, page_count: u64 }
 
 impl PageSource for Image {
     fn node(s: Self, r: u64) -> [u8] fails { Error } { image_node(s.file, s.page_size, s.page_count, r)? }
+    fn again(s: Self, r: u64) -> [u8] { page_slice(s.file, s.page_size, r) }
     fn long(s: Self, head: u64, len: u64) -> [u8] fails { Error } {
         let span = image_long_span(s.file, s.page_size, s.page_count, head, len)?
         if !long_header_ok(span, len) { fail corrupt(ref_number(head), .Kind) }

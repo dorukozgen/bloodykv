@@ -8,6 +8,9 @@ priv struct Step { frame: u64, child: u64 }
 
 priv struct Work {
     txn: u64
+    /// The newest durable commit when the transaction began. Pages written since are in no
+    /// snapshot that a crash could bring back.
+    durable: u64
     base: Pages
     frames: Frames
     space: Space
@@ -21,6 +24,10 @@ impl PageSource for Work {
     fn node(s: Self, r: u64) -> [u8] fails { Error } {
         if ref_is_frame(r) { return s.frames.bufs[ref_frame(r)].view_of() }
         s.base.node(r)?
+    }
+    @inline
+    fn again(s: Self, r: u64) -> [u8] {
+        if ref_is_frame(r) { s.frames.bufs[ref_frame(r)].view_of() } else { s.base.again(r) }
     }
     fn long(s: Self, head: u64, len: u64) -> [u8] fails { Error } {
         if ref_is_frame(head) { return s.frames.bufs[ref_frame(head)].view_of()[PAGE_HEADER..PAGE_HEADER + len] }
@@ -36,6 +43,8 @@ priv fn work_page_size(w: Work) -> u64 { w.frames.page_size }
 priv fn work_release(mut w: Work, number: u64, n: u64, written_by: u64) fails { Error } {
     if written_by == w.txn {
         space_return(mut w.space, mut w.claims, number, n)?
+    } else if written_by > w.durable {
+        claims_retire_young(mut w.claims, number, n)
     } else {
         claims_retire(mut w.claims, number, n)
     }

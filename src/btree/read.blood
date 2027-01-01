@@ -110,26 +110,30 @@ priv fn walk_next<S: PageSource + ?Discard>(mut w: Walk, src: S) -> Option<(u64,
         let depth = w.at.len()
         if depth == 0 { return .None }
         let (r, i) = w.at[depth - 1]
-        let p = src.node(r)?
-        if i < node_count(p) {
+        if i < node_count(src.node(r)?) {
             w.at[depth - 1].1 = i + 1
             return .Some((r, i))
         }
-        // This leaf is done: climb to the nearest branch with another child, then back down.
-        let up = depth - 1
-        loop {
-            if up == 0 { return .None }
-            up -= 1
-            let (b, child) = w.at[up]
-            let parent = src.node(b)?
-            if child < node_count(parent) {
-                w.at.truncate(up + 1)
-                w.at[up].1 = child + 1
-                walk_down(mut w, src, branch_child(parent, child + 1), .Some(page_level(parent)), false)?
-                break
-            }
+        if !walk_over(mut w, src)? { return .None }
+    }
+}
+
+/// Goes from the end of a leaf to the start of the next one, by climbing to the nearest branch with
+/// another child. Answers false if there is none.
+priv fn walk_over<S: PageSource + ?Discard>(mut w: Walk, src: S) -> bool fails { Error } {
+    let up = w.at.len() - 1
+    while up > 0 {
+        up -= 1
+        let (b, child) = w.at[up]
+        let parent = src.node(b)?
+        if child < node_count(parent) {
+            w.at.truncate(up + 1)
+            w.at[up].1 = child + 1
+            walk_down(mut w, src, branch_child(parent, child + 1), .Some(page_level(parent)), false)?
+            return true
         }
     }
+    false
 }
 
 /// Steps back over the previous entry and answers its leaf and cell, or `.None` at the start.

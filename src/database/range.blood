@@ -1,4 +1,8 @@
 /// Ordered iteration, from either end.
+///
+/// Going forward costs one descent when the range is made and, from then on, one page access for
+/// each entry. Where the range ends is worked out once for each leaf, with a single search, and
+/// nothing is prepared for going backward until someone does.
 namespace bloodykv
 
 /// A key and its value, valid until the range they came from moves on.
@@ -15,8 +19,23 @@ impl PageSource for Origin {
     fn node(s: Self, r: u64) -> [u8] fails { Error } {
         match s { .Snapshot { pages } => pages.node(r)?, .Changes { work } => work.node(r)? }
     }
+    @inline
+    fn again(s: Self, r: u64) -> [u8] {
+        match s { .Snapshot { pages } => pages.again(r), .Changes { work } => work.again(r) }
+    }
     fn long(s: Self, head: u64, len: u64) -> [u8] fails { Error } {
         match s { .Snapshot { pages } => pages.long(head, len)?, .Changes { work } => work.long(head, len)? }
+    }
+}
+
+/// An end of a range that the range keeps for itself.
+priv enum Limit { None, Included { key: Vec<u8> }, Excluded { key: Vec<u8> } }
+
+priv fn limit_of(b: Bound) -> Limit {
+    match b {
+        .Unbounded => .None
+        .Included { key } => .Included { key: key.to_vec() }
+        .Excluded { key } => .Excluded { key: key.to_vec() }
     }
 }
 
@@ -29,12 +48,23 @@ impl PageSource for Origin {
 /// ```
 pub struct Range {
     priv src: Origin
+    priv tree: Tree
     priv front: Walk
-    priv back: Walk
-    /// The first cell past the range going forward, and going back.
-    priv end: Option<(u64, u64)>
+    priv upper: Limit
+    /// How many cells of the leaf in front come before the upper end, and whether that end is in
+    /// it. Only worth anything while `looked` is set.
+    priv stop: u64
+    priv ends_here: bool
+    priv looked: bool
+    /// The way from the back, prepared by the first `next_back`.
+    priv back: Option<Walk>
+    /// The last cell each direction returned, where the other one has to stop. Before `next` has
+    /// returned anything, `start` is the cell before the range.
     priv start: Option<(u64, u64)>
+    priv end: Option<(u64, u64)>
+    /// The key of the last entry, and the leaf whose prefix it starts with.
     priv key: std.bytes.Bytes
+    priv key_leaf: u64
     priv done: bool
 }
 
@@ -57,32 +87,18 @@ priv fn range_is_empty(from: Bound, to: Bound) -> bool {
 
 priv fn range_new(src: Origin, t: Tree, from: Bound, to: Bound) -> Range from { src } fails { Error } {
     let front = Walk { at: [] }
-    let back = Walk { at: [] }
     let done = t.root == NO_REF || range_is_empty(from, to)
-    let start: Option<(u64, u64)> = .None
-    let end: Option<(u64, u64)> = .None
     if !done {
         match from {
             .Unbounded => walk_edge(mut front, src, t, false)?
             .Included { key } => walk_seek(mut front, src, t, key, false)?
             .Excluded { key } => walk_seek(mut front, src, t, key, true)?
         }
-        match to {
-            .Unbounded => walk_edge(mut back, src, t, true)?
-            .Included { key } => walk_seek(mut back, src, t, key, true)?
-            .Excluded { key } => walk_seek(mut back, src, t, key, false)?
-        }
-        // The cells just outside, which is where each direction has to stop.
-        if bound_key(to).is_some() {
-            let probe = Walk { at: back.at.clone() }
-            end = walk_next(mut probe, src)?
-        }
-        if bound_key(from).is_some() {
-            let probe = Walk { at: front.at.clone() }
-            start = walk_prev(mut probe, src)?
-        }
     }
-    Range { src, front, back, end, start, key: std.bytes.Bytes.new(), done }
+    Range {
+        src, tree: t, front, upper: limit_of(to), stop: 0, ends_here: false, looked: false, back: .None,
+        start: .None, end: .None, key: std.bytes.Bytes.new(), key_leaf: NO_REF, done,
+    }
 }
 
 priv fn range_prefix(src: Origin, t: Tree, prefix: [u8]) -> Range from { src } fails { Error } {
@@ -95,10 +111,42 @@ priv fn range_prefix(src: Origin, t: Tree, prefix: [u8]) -> Range from { src } f
     range_new(src, t, .Included { key: prefix }, .Excluded { key: after })?
 }
 
+/// How many cells of leaf `p` come before the upper end.
+priv fn cells_below(p: [u8], upper: Limit) -> u64 {
+    match upper {
+        .None => node_count(p)
+        .Excluded { key } => node_find(p, key).at
+        .Included { key } => { let spot = node_find(p, key); if spot.hit { spot.at + 1 } else { spot.at } }
+    }
+}
+
+/// Steps over the next cell of the range and answers it.
+@inline
+priv fn range_step(mut r: Range) -> Option<(u64, u64)> fails { Error } {
+    loop {
+        let depth = r.front.at.len()
+        let (leaf, i) = r.front.at[depth - 1]
+        if !r.looked {
+            let p = r.src.node(leaf)?
+            let count = node_count(p)
+            let stop = cells_below(p, r.upper)
+            r.stop = stop
+            r.ends_here = stop < count
+            r.looked = true
+        }
+        if i < r.stop {
+            r.front.at[depth - 1].1 = i + 1
+            return .Some((leaf, i))
+        }
+        if r.ends_here || !walk_over(mut r.front, r.src)? { return .None }
+        r.looked = false
+    }
+}
+
 /// The next entry from the front, or `.None` when the range is used up.
 pub fn Range.next(mut r: Range) -> Option<Entry> from { r } fails { Error } {
     if r.done { return .None }
-    let cell = walk_next(mut r.front, r.src)?
+    let cell = range_step(mut r)?
     if cell.is_none() || cell == r.end {
         r.done = true
         return .None
@@ -107,10 +155,29 @@ pub fn Range.next(mut r: Range) -> Option<Entry> from { r } fails { Error } {
     range_entry(mut r, cell ?? (NO_REF, 0))?
 }
 
+/// Finds the back end, and the cell before the range unless `next` has already moved past it.
+priv fn range_prepare_back(mut r: Range) fails { Error } {
+    let back = Walk { at: [] }
+    match r.upper {
+        .None => walk_edge(mut back, r.src, r.tree, true)?
+        .Included { key } => walk_seek(mut back, r.src, r.tree, key, true)?
+        .Excluded { key } => walk_seek(mut back, r.src, r.tree, key, false)?
+    }
+    if r.start.is_none() {
+        let probe = Walk { at: r.front.at.clone() }
+        let before = walk_prev(mut probe, r.src)?
+        r.start = before
+    }
+    r.back = .Some(back)
+}
+
 /// The next entry from the back, or `.None` when the range is used up.
 pub fn Range.next_back(mut r: Range) -> Option<Entry> from { r } fails { Error } {
     if r.done { return .None }
-    let cell = walk_prev(mut r.back, r.src)?
+    if r.back.is_none() { range_prepare_back(mut r)? }
+    let back = r.back.take().unwrap_or(Walk { at: [] })
+    let cell = walk_prev(mut back, r.src)?
+    r.back = .Some(back)
     if cell.is_none() || cell == r.start {
         r.done = true
         return .None
@@ -119,16 +186,25 @@ pub fn Range.next_back(mut r: Range) -> Option<Entry> from { r } fails { Error }
     range_entry(mut r, cell ?? (NO_REF, 0))?
 }
 
-/// The entry in `cell`. A key whose node shares a prefix is put together in the range's buffer;
-/// any other is a slice of its page.
+/// The entry in `cell`, whose leaf has just been walked through. A key whose node shares a prefix is
+/// put together in the range's buffer, where the prefix stays for the next one; any other is a slice
+/// of its page.
 @inline
 priv fn range_entry(mut r: Range, cell: (u64, u64)) -> Option<Entry> from { r } fails { Error } {
-    if node_prefix_len(r.src.node(cell.0)?) > 0 {
+    let (leaf, i) = cell
+    let shared = node_prefix_len(r.src.again(leaf))
+    if shared > 0 {
         let key = std.mem.take(mut r.key)
-        node_key_into(r.src.node(cell.0)?, cell.1, mut key)
+        if r.key_leaf != leaf {
+            key.clear()
+            key.push_bytes(node_prefix(r.src.again(leaf)))
+        }
+        key.truncate(shared)
+        key.push_bytes(node_suffix(r.src.again(leaf), i))
         r.key = key
+        r.key_leaf = leaf
     }
-    let p = r.src.node(cell.0)?
-    let key = if node_prefix_len(p) > 0 { r.key.view_of() } else { node_suffix(p, cell.1) }
-    .Some(Entry { key, value: leaf_value(r.src, p, cell.1)? })
+    let p = r.src.again(leaf)
+    let key = if shared > 0 { r.key.view_of() } else { node_suffix(p, i) }
+    .Some(Entry { key, value: leaf_value(r.src, p, i)? })
 }

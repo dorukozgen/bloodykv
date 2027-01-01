@@ -175,4 +175,5 @@ declarations, no `unsafe`.
 grant.
 
 **Why.** Memory safety then rests on the compiler alone. Tests can replace the file system
-underneath the whole engine, which is how crashes and failing disks can be tested.
+underneath the whole engine, which is how crashes and failing disks can be tested. And it is fast
+enough; see [the benchmarks](../benchmarks/README.md).

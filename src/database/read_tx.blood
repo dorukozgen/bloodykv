@@ -23,6 +23,8 @@ impl PageSource for ReadTx {
     @inline
     fn node(s: Self, r: u64) -> [u8] fails { Error } { s.pages.node(r)? }
     @inline
+    fn again(s: Self, r: u64) -> [u8] { s.pages.again(r) }
+    @inline
     fn long(s: Self, head: u64, len: u64) -> [u8] fails { Error } { s.pages.long(head, len)? }
 }
 
