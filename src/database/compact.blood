@@ -1,0 +1,34 @@
+/// Writing a database out anew, without the space it no longer uses.
+namespace bloodykv
+
+/// Copies the newest commit into a new database at `path`, where nothing may stand yet. The copy
+/// has no free pages and its leaves are full, so it is as small as this data gets. Readers and
+/// writers of this database go on meanwhile; what they commit after the copy began is not in it.
+pub fn Database.compact_into(db: Database, path: str) needs { std.sys.Fs } fails { Error } {
+    let options = db.inner.with { i => Options { page_size: i.page_size, max_dirty_bytes: i.options.max_dirty_bytes } }
+    let copy = Database.create(path, options)?
+    let copied = try compact_tables(db, copy)
+    let closed = try Database.close(move copy)
+    // Nothing was committed to a copy that failed, so there is nothing in it to keep.
+    if copied.is_err() || closed.is_err() { let _ = try std.sys.Fs.remove(path) }
+    copied?
+    closed?
+}
+
+priv fn compact_tables(db: Database, copy: Database) needs { std.sys.Fs } fails { Error } {
+    db.read { mut from =>
+        copy.write { mut to =>
+            for name in from.table_names()? {
+                let source = from.open_table(name)?
+                let target = to.create_table(name)?
+                compact_entries(from, source, mut to, target)?
+            }
+        }?
+    }?
+}
+
+/// Entries arrive in order, which is what fills pages completely.
+priv fn compact_entries(from: ReadTx, source: Table, mut to: WriteTx, target: Table) needs { std.sys.Fs } fails { Error } {
+    let all = from.iter(source)?
+    while all.next()? is .Some(e) { let _ = to.insert(target, e.key, e.value)? }
+}

@@ -1,0 +1,26 @@
+namespace bloodykv
+
+test "a compacted copy holds the same entries in fewer pages" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/a.bkv")?
+        defer { let _ = try Database.close(move db) }
+        for round in 0u64..10 {
+            db.write { mut tx =>
+                let t = tx.ensure_table("t")?
+                for i in 0u64..600 { let _ = tx.insert(t, t_u64(std.hash.mix64(round * 600 + i)), "value $i")? }
+                for i in 0u64..300 { let _ = tx.remove(t, t_u64(std.hash.mix64(round * 600 + i * 2)))? }
+            }?
+        }
+        db.compact_into("/b.bkv")?
+        assert (try db.compact_into("/b.bkv")) == .Err(Error.Exists)
+        let copy = Database.open("/b.bkv")?
+        defer { let _ = try Database.close(move copy) }
+        let (old, new) = (db.verify()?, copy.verify()?)
+        assert new.entries == 3000 && old.entries == 3000 && new.unused_pages == 0
+        assert new.leaf_pages * 5 < old.leaf_pages * 4 && new.pages * 3 < old.pages * 2
+        copy.read { mut tx =>
+            let t = tx.open_table("t")?
+            assert tx.get(t, t_u64(std.hash.mix64(601)))? == .Some(b"value 1"[..])
+        }?
+    }
+}
