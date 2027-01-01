@@ -25,6 +25,10 @@ impl PageSource for Work {
         if ref_is_frame(r) { return s.frames.bufs[ref_frame(r)].view_of() }
         s.base.node(r)?
     }
+    @inline
+    fn again(s: Self, r: u64) -> [u8] {
+        if ref_is_frame(r) { s.frames.bufs[ref_frame(r)].view_of() } else { s.base.again(r) }
+    }
     fn long(s: Self, head: u64, len: u64) -> [u8] fails { Error } {
         if ref_is_frame(head) { return s.frames.bufs[ref_frame(head)].view_of()[PAGE_HEADER..PAGE_HEADER + len] }
         s.base.long(head, len)?

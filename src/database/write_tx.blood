@@ -50,6 +50,8 @@ impl PageSource for WriteTx {
     @inline
     fn node(s: Self, r: u64) -> [u8] fails { Error } { s.work.node(r)? }
     @inline
+    fn again(s: Self, r: u64) -> [u8] { s.work.again(r) }
+    @inline
     fn long(s: Self, head: u64, len: u64) -> [u8] fails { Error } { s.work.long(head, len)? }
 }
 
