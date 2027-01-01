@@ -91,7 +91,7 @@ priv fn recover(file: std.os.Fd, path: str, options: Options) -> Opened needs { 
     let map = file_map(file)?
     let found = try {
         let (r, space) = recover_from(map.view_of(), file_len)?
-        settle(file, path, map.view_of(), r)?
+        settle(file, path, r)?
         (r, space)
     }
     let (r, space) = match move found {
@@ -134,13 +134,12 @@ priv fn recover_from(file: [u8], file_len: u64) -> (Recovered, Space) fails { Er
 ///
 /// What a file shows comes from the system's memory. Whoever made the commit may have been stopped
 /// before its flush returned, or the flush failed. Linux then takes the pages it could not write for
-/// written: it goes on showing them, and the next flush succeeds without them. So it takes more than
-/// a flush. The record is written again, with the very same bytes, which cannot hurt one that is
-/// there already. What it leads to had been flushed before it was written for the first time.
-priv fn settle(file: std.os.Fd, path: str, shown: [u8], r: Recovered) needs { std.sys.Fs } fails { Error } {
-    let at = r.slot * r.meta.page_size
-    let record = shown[at..at + r.meta.page_size].to_vec()
-    file_write(file, at, record)?
+/// written: it goes on showing them, until it needs the memory, and the next flush succeeds without
+/// them. So it takes more than a flush. The record is written again as it was read, which gives the
+/// very same bytes and cannot hurt one that is there already. What it leads to had been flushed
+/// before it was written for the first time.
+priv fn settle(file: std.os.Fd, path: str, r: Recovered) needs { std.sys.Fs } fails { Error } {
+    file_write(file, r.slot * r.meta.page_size, meta_encode(r.meta, r.slot))?
     file_flush(file, file_traits(file))?
     // If nothing was ever committed to the file, its name may be just as new.
     if r.meta.txn < META_SLOTS { file_sync_parent(path)? }

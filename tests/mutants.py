@@ -72,7 +72,7 @@ MUTANTS = {
     ),
     "newest commit not written again on opening": (
         "src/database/open.blood",
-        "    file_write(file, at, record)?\n",
+        "    file_write(file, r.slot * r.meta.page_size, meta_encode(r.meta, r.slot))?\n",
         "",
         "a new start",
     ),
