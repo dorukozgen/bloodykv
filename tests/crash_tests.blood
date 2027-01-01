@@ -79,9 +79,12 @@ priv fn t_crash_everywhere(start: Vec<u8>, h: T_History, ops: [DiskOp], mut rng:
     // Nobody was promised anything about a file whose creation has not finished.
     let p = Platter { safe: start.clone(), loose: [], promised: if start.is_empty() { 0 } else { h.first } }
     let crashes: u64 = 0
+    // What a program did before it was started again is another history.
+    let begun = !ops.any({ op => op is .Restart })
     for op in ops {
         t_advance(mut p, op)
-        if op is .Promise { .. } || rng.below(every) != 0 { continue }
+        if op is .Restart { begun = true }
+        if !begun || op is .Promise { .. } || rng.below(every) != 0 { continue }
         let ways: [u64; 4] = [0, 8, 1 + rng.below(7), 1 + rng.below(7)]
         for keep in ways {
             if p.loose.is_empty() && keep > 0 { break }
@@ -140,5 +143,74 @@ test "power loss anywhere, a long history of small commits" (seed: u64) {
 test "power loss anywhere, a long history of scattered changes" (seed: u64) {
     provide { std.sys.MemFs } {
         assert t_crash_history(seed + 300, 120, T_Shape { keys: 3000, steps: 90, long_in: 400 }, 12)? > 30
+    }
+}
+
+/// Commits until the disk fails. Answers the state of a commit that was left in doubt.
+priv fn t_until_failure(mut h: T_History, mut rng: std.rand.Rng, shape: T_Shape, r: Recorder) -> Option<T_World> needs { std.sys.Fs } fails { Error } {
+    let db = match (try Database.open(DISK_PATH)) {
+        .Ok(db) => db
+        // Creating it failed, and may have left anything.
+        .Err(_) => return .None
+    }
+    defer { let _ = try Database.close(move db) }
+    for _ in 0u64..8 {
+        let next = h.worlds[h.worlds.len() - 1].clone()
+        let tx = db.begin_write()?
+        t_change(mut tx, mut next, mut rng, shape) catch { e => { tx.rollback(); fail e } }
+        let how: Durability = if rng.below(4) == 0 { .Deferred } else { .Immediate }
+        match (try tx.commit_with(how)) {
+            .Ok(version) => {
+                if version == h.first + h.worlds.len() { h.worlds.push(next) }
+                if how is .Immediate { t_promise(r, version) }
+            }
+            .Err(.CommitUnknown) => return .Some(next)
+            .Err(e) => return if e is .Io { op: .Sync, .. } { .None } else { continue }
+        }
+    }
+    .None
+}
+
+/// Starts again with what the failure left. Whatever the database shows now, it has to keep.
+priv fn t_restart(mut h: T_History, doubtful: Option<T_World>, r: Recorder) needs { std.sys.Fs } fails { Error } {
+    t_note(r, .Restart)
+    let db = Database.open(DISK_PATH)?
+    defer { let _ = try Database.close(move db) }
+    let version = db.verify()?.version
+    if doubtful is .Some(w) && version == h.first + h.worlds.len() { h.worlds.push(w.clone()) }
+    assert version < h.first + h.worlds.len()
+    // Deferred commits are gone, and their numbers will be given out again.
+    h.worlds.truncate(version - h.first + 1)
+    t_promise(r, version)
+}
+
+/// Fails disk operation number `at`, starts again, commits some more, and loses power anywhere after
+/// the new start. Answers whether there was such an operation.
+priv fn t_fail_restart_crash(at: u64, seed: u64) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let rng = std.rand.seeded(seed)
+    let h = T_History { first: 0, worlds: [t_world(), t_world()] }
+    let shape = T_Shape { keys: 30, steps: 6, long_in: 20 }
+    let r = t_recorder(DiskFault { at, code: std.os.EIO })
+    provide { std.sys.MemFs, RecordedFs(r) } {
+        let ran = try {
+            let doubtful = t_until_failure(mut h, mut rng, shape, r)?
+            // The disk is fine again, or never failed.
+            r.inner.with_mutex { mut log => log.fault.at = 0 }
+            t_restart(mut h, doubtful, r)?
+            t_commits(mut h, mut rng, 4, shape, 67108864, r)?
+        }
+        assert ran.is_ok()
+    }
+    let hit = t_failed(r)
+    let ops = t_recorded(move r)
+    let _ = t_crash_everywhere([], h, ops, mut rng, 2, 0)?
+    hit
+}
+
+test "power loss after a failed disk operation and a new start" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let at: u64 = 1
+        while t_fail_restart_crash(at, seed * 1000 + at)? { at += 1 }
+        assert at > 10
     }
 }

@@ -138,7 +138,7 @@ transaction with a hundred changes takes about six times as long as one with a s
 |---|---|
 | `DiskFull`, `Io` on a write | The transaction is rolled back. Make room and try again. |
 | `Io` on a flush, then `Poisoned` | The transaction is not stored, and the handle only reads. Reopen the database. |
-| `CommitUnknown` | The commit may or may not be stored. Reopen the database and look. |
+| `CommitUnknown` | The commit may or may not be stored. Reopen the database and look: what it shows then is stored. |
 | `Corrupt` | The file is damaged. `db.verify()` reads all of it; other tables may still be fine. |
 | `Locked` | Someone else has the database open. |
 

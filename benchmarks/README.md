@@ -91,7 +91,9 @@ SQLite 3.55.0. One million entries, 500 commits, the median of three rounds.
   about the same time. redb and SQLite flush once and are faster by almost that one flush. With a hundred
   updates to a commit the difference is mostly gone.
 - **Opening** reads the free-space log, where LMDB only reads its two meta pages. redb was closed properly
-  here; after a crash it has more to do.
+  here; after a crash it has more to do. The number for BloodyKV is from before opening began to
+  [write and flush the newest record](../docs/decisions.md#11-opening-a-database-writes-to-it), which adds
+  about 0.4 ms.
 - **File size** is that after removing half of one table. Engines that write changed pages to new places
   need room for the copies. SQLite puts them back where they were, after writing them to its log.
 
