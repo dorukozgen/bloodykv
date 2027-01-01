@@ -5,6 +5,7 @@ blood test                                   # everything, less than half a minu
 blood test -k "power loss" --seeds 200       # one group of tests, with more histories
 blood test --release                         # the optimized build
 python3 tests/mutants.py                     # do the tests notice a broken engine?
+python3 tests/format.py                      # does a reader that shares no code agree with the engine?
 ```
 
 Tests whose name ends in random histories take a seed. By default they run with seeds 0 to 7; a
@@ -48,6 +49,11 @@ What it showed when it was opened has to be there.
 what they held one commit earlier, as after a lost write, and files cut short. Each must be
 reported, with the right page, or be in a place that means nothing. Damage in one table must not
 keep another from being read.
+
+**The file format** (`tests/format.py`). A reader in Python, written from [FORMAT.md](../FORMAT.md) alone.
+The engine writes databases with random histories (`tools/samples`). The reader checks everything the
+specification says about each, and has to find the same entries. Then pages of a single-flush commit are
+damaged, and both have to go back to the same older commit.
 
 **The protocol** (`tests/protocol_tests.blood`). A model of the commit protocol and of the rule for
 reusing pages, with a reader, commits with two flushes, with one and with none, transactions given up half

@@ -23,7 +23,8 @@ lose or damage data stops everything else.
 
 ## Phase 1: storage foundation
 
-- [x] The format is specified down to the byte: [FORMAT.md](FORMAT.md).
+- [x] The format is specified down to the byte: [FORMAT.md](FORMAT.md). A reader written from it, in
+      another language and without the engine's code, finds the same entries in every database.
 - [x] No corrupted byte in a page, a meta slot or the free-space log goes unnoticed or causes a trap.
 - [x] The allocator never hands out a page twice, never frees one twice, and its log replays to the
       same state, over random histories.
