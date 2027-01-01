@@ -1,7 +1,8 @@
 """Turns the JSON lines of the benchmark programs into a Markdown table, one column per engine.
 
 Usage: python3 table.py FILE...
-Lines of repeated runs are combined by taking the median.
+Of several runs, the fastest counts, for each workload by itself: whatever else a machine and its disk do can
+only make an engine slower. Sizes are medians.
 """
 import json
 import statistics
@@ -33,15 +34,23 @@ def main() -> None:
         for w in workloads:
             print(f"| {w} | " + " | ".join(cell(runs[w].get(e, [])) for e in engines) + " |")
 
+    def fastest(rows: list[dict]) -> dict:
+        return min(rows, key=lambda r: r["ns"] / max(r["ops"], 1))
+
+    def ns_per_op(rows: list[dict]) -> float:
+        return fastest(rows)["ns"] / max(fastest(rows)["ops"], 1)
+
     def per_op(rows: list[dict]) -> str:
         if not rows:
             return "-"
-        ns = statistics.median(r["ns"] / max(r["ops"], 1) for r in rows)
-        return f"{ns:,.0f}" if ns < 100_000 else f"{ns / 1000:,.0f} µs"
+        # The slowest engine decides the unit for the whole row.
+        in_us = max(ns_per_op(other) for other in runs[rows[0]["workload"]].values()) >= 100_000
+        return f"{ns_per_op(rows) / 1000:,.0f} µs" if in_us else f"{ns_per_op(rows):,.0f}"
 
     def latency(rows: list[dict]) -> str:
-        p = [median(rows, k) for k in ("p50_ns", "p95_ns", "p99_ns")]
-        return "-" if p[0] is None else " / ".join(f"{v / 1000:,.0f}" for v in p if v is not None)
+        if not rows:
+            return "-"
+        return " / ".join(f"{fastest(rows)[k] / 1000:,.0f}" for k in ("p50_ns", "p95_ns", "p99_ns"))
 
     def written(rows: list[dict]) -> str:
         values = [r["bytes_written"] / r["ops"] for r in rows if "bytes_written" in r]
@@ -50,9 +59,10 @@ def main() -> None:
     table("ns per operation", per_op, runs)
     table("µs per commit, p50 / p95 / p99", latency, [w for w in runs if any("p50_ns" in r for rs in runs[w].values() for r in rs)])
     table("bytes written per operation", written, [w for w in runs if any("bytes_written" in r for rs in runs[w].values() for r in rs)])
-    sizes = {e: median(runs.get("reopen", {}).get(e, []), "file_bytes") for e in engines}
-    print("\n| at the end | " + " | ".join(engines) + " |\n|---|" + "---:|" * len(engines))
-    print("| file, MiB | " + " | ".join("-" if sizes[e] is None else f"{sizes[e] / 2**20:,.0f}" for e in engines) + " |")
+    print("\n| at the end, MiB | " + " | ".join(engines) + " |\n|---|" + "---:|" * len(engines))
+    for name, key in (("files", "file_bytes"), ("written in all", "bytes_in_all")):
+        sizes = [median(runs.get("reopen", {}).get(e, []), key) for e in engines]
+        print(f"| {name} | " + " | ".join("-" if s is None else f"{s / 2**20:,.0f}" for s in sizes) + " |")
 
 
 main()

@@ -64,6 +64,8 @@ lose or damage data stops everything else.
       [benchmarks/README.md](benchmarks/README.md).
 - [x] Commits with a single flush, as an option. They pass the same tests as the others, and take
       about half the time if they are small.
+- [ ] Commits from several threads that share a flush. Today they wait for each other, and each flushes for
+      itself.
 - [ ] Loading sorted data straight into full pages.
 - [ ] Results for databases several times larger than memory, and with cold caches.
 - [ ] Results on a machine with nothing else to do, with confidence intervals.

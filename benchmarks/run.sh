@@ -5,7 +5,7 @@
 #
 # Databases are made in a new directory below BENCH_DIR (default: bench-out in this repository) and
 # removed afterwards. Put it on the disk you want to measure: on a RAM disk, flushing costs nothing
-# and the results for durable commits mean nothing.
+# and the results for durable commits mean nothing. What each run measured stays there, in results.jsonl.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -14,7 +14,7 @@ commits=${2:-500}
 rounds=${3:-3}
 shift $(($# < 3 ? $# : 3))
 engines=("$@")
-[ ${#engines[@]} -gt 0 ] || engines=(bloodykv lmdb redb sqlite)
+[ ${#engines[@]} -gt 0 ] || engines=(bloodykv lmdb redb sqlite surrealkv)
 
 out=${BENCH_DIR:-$root/bench-out}
 mkdir -p "$out"
@@ -25,9 +25,12 @@ trap 'rm -rf "$work"' EXIT
 cargo build --release --quiet --manifest-path "$root/benchmarks/rivals/Cargo.toml" \
   --target-dir "$out/target" >&2
 
-# One round after the other, so that whatever else the machine does hits every engine alike.
+# One round after the other, and every other one backwards, so that whatever else the machine does, or the run
+# before has left to do, hits every engine alike.
+count=${#engines[@]}
 for ((round = 1; round <= rounds; round++)); do
-  for engine in "${engines[@]}"; do
+  for ((i = 0; i < count; i++)); do
+    engine=${engines[round % 2 ? i : count - 1 - i]}
     dir=$work/$engine-$round
     mkdir "$dir"
     # What the last run wrote and removed must not slow this one down.
@@ -43,7 +46,6 @@ for ((round = 1; round <= rounds; round++)); do
   done
 done
 
-files=()
-for engine in "${engines[@]}"; do files+=("$work/$engine.jsonl"); done
-echo "$entries entries, $commits commits, median of $rounds rounds"
-python3 "$root/benchmarks/table.py" "${files[@]}"
+for engine in "${engines[@]}"; do cat "$work/$engine.jsonl"; done >"$out/results.jsonl"
+echo "$entries entries, $commits commits, the fastest of $rounds rounds"
+python3 "$root/benchmarks/table.py" "$out/results.jsonl"
