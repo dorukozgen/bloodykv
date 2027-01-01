@@ -1,0 +1,60 @@
+/// Finding entries by something other than their key. The index is a table like any other, and
+/// because both are changed in one transaction, neither can ever disagree with the other.
+///
+///     blood run bloodykv_examples.secondary_index.main
+namespace bloodykv_examples.secondary_index
+
+@derive(Copy, Eq, Show)
+pub enum Problem { EmailTaken, Storage { error: bloodykv.Error } }
+
+/// Adds a user, or refuses if someone else has the address.
+pub fn add_user(db: bloodykv.Database, id: str, email: str) needs { std.sys.Fs } fails { Problem } {
+    let taken = try db.write { mut tx =>
+        let users = tx.ensure_table("users")?
+        let by_email = tx.ensure_table("users by email")?
+        if tx.contains(by_email, email)? {
+            true
+        } else {
+            tx.insert_new(users, id, email)?
+            tx.insert_new(by_email, email, id)?
+            false
+        }
+    }
+    match taken {
+        .Ok(false) => ()
+        .Ok(true) => fail Problem.EmailTaken
+        .Err(error) => fail Problem.Storage { error }
+    }
+}
+
+/// The id of the user with this address.
+pub fn find_user(db: bloodykv.Database, email: str) -> Option<str> needs { std.sys.Fs } fails { bloodykv.Error } {
+    db.read { mut tx =>
+        let by_email = tx.open_table("users by email")?
+        match tx.get(by_email, email)? {
+            .Some(id) => Option.Some(std.text.from_utf8_lossy(id))
+            .None => Option<str>.None
+        }
+    }?
+}
+
+priv fn demo(path: str) -> str needs { std.sys.Fs } fails { bloodykv.Error, Problem } {
+    let db = bloodykv.Database.open(path)?
+    defer { let _ = try bloodykv.Database.close(move db) }
+    // Running this twice finds the address taken the second time, which is fine here.
+    match (try add_user(db, "42", "ada@example.org")) {
+        .Ok(_) | .Err(.EmailTaken) => ()
+        .Err(e) => fail e
+    }
+    let id = find_user(db, "ada@example.org")? ?? "nobody"
+    "ada@example.org belongs to user $id\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text = try { demo("index.bkv")? } catch {
+        Problem.EmailTaken => "the address is taken\n"
+        Problem.Storage { error } => "storage: $error\n"
+        error => { std.sys.Stdio.eprintln("storage: $error"); return 1 }
+    }
+    if (try std.sys.Stdio.write_out(text)).is_ok() { 0 } else { 1 }
+}

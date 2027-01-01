@@ -1,0 +1,24 @@
+/// The examples run as part of the tests, so that they keep working.
+namespace bloodykv_examples
+
+test "quickstart" {
+    provide { std.sys.MemFs } {
+        for _ in 0u64..2 { assert quickstart.greet("/q.bkv")? == "user:1 is Alice\nuser:2 is Bob\n" }
+    }
+}
+
+priv fn t_index(db: bloodykv.Database) needs { std.sys.Fs } fails { bloodykv.Error, secondary_index.Problem } {
+    secondary_index.add_user(db, "1", "ada@example.org")?
+    secondary_index.add_user(db, "2", "bob@example.org")?
+    assert (try secondary_index.add_user(db, "3", "ada@example.org")) == .Err(secondary_index.Problem.EmailTaken)
+    assert secondary_index.find_user(db, "ada@example.org")? == .Some("1")
+    assert secondary_index.find_user(db, "eve@example.org")? == .None
+}
+
+test "secondary index" {
+    provide { std.sys.MemFs } {
+        let db = bloodykv.Database.open("/i.bkv")?
+        defer { let _ = try bloodykv.Database.close(move db) }
+        t_index(db)?
+    }
+}
