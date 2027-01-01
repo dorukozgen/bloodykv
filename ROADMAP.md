@@ -7,7 +7,7 @@ lose or damage data stops everything else.
 |---|---|
 | [0. Research and feasibility](#phase-0-research-and-feasibility) | done |
 | [1. Storage foundation](#phase-1-storage-foundation) | done |
-| [2. B+Tree](#phase-2-btree) | planned |
+| [2. B+Tree](#phase-2-btree) | done |
 | [3. Transactions and durability](#phase-3-transactions-and-durability) | planned |
 | [4. Snapshots and concurrency](#phase-4-snapshots-and-concurrency) | planned |
 | [5. Developer experience](#phase-5-developer-experience) | planned |
@@ -30,9 +30,9 @@ lose or damage data stops everything else.
 
 ## Phase 2: B+Tree
 
-- [ ] Random edits agree with a sorted list for short, long, prefixed and arbitrary keys.
-- [ ] Every tree invariant holds after every round of edits.
-- [ ] Keys added in order fill their pages to more than 90 percent.
+- [x] Random edits agree with a sorted list for short, long, prefixed and arbitrary keys.
+- [x] Every tree invariant holds after every round of edits.
+- [x] Keys added in order fill their pages to more than 90 percent.
 
 ## Phase 3: transactions and durability
 
