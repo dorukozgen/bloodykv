@@ -14,7 +14,7 @@ commits=${2:-500}
 rounds=${3:-3}
 shift $(($# < 3 ? $# : 3))
 engines=("$@")
-[ ${#engines[@]} -gt 0 ] || engines=(bloodykv lmdb redb sqlite)
+[ ${#engines[@]} -gt 0 ] || engines=(bloodykv lmdb redb sqlite surrealkv)
 
 out=${BENCH_DIR:-$root/bench-out}
 mkdir -p "$out"
