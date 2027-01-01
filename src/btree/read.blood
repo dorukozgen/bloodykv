@@ -1,0 +1,159 @@
+/// Lookups and ordered walks over a B+Tree, for any source of pages.
+namespace bloodykv
+
+/// One tree: the reference to its root and what is in it.
+@derive(Copy, Eq, Show)
+priv struct Tree {
+    root: u64
+    /// Entries.
+    len: u64
+    /// Entries whose value has pages of its own. When there are none, freeing the tree need not
+    /// look into its leaves.
+    longs: u64
+}
+
+priv fn tree_empty() -> Tree { Tree { root: NO_REF, len: 0, longs: 0 } }
+
+/// Checks that a page sits one level below its parent, which also rules out cycles. `above` is the
+/// parent's level, or `.None` at the root.
+@inline
+priv fn check_level(p: [u8], r: u64, above: Option<u8>) fails { Error } {
+    if above is .Some(level) && page_level(p) + 1 != level { fail corrupt(ref_number(r), .Kind) }
+}
+
+/// The value bytes of leaf cell `i`.
+@inline
+priv fn leaf_value<S: PageSource + ?Discard>(src: S, p: [u8], i: u64) -> [u8] from { src, p } fails { Error } {
+    match leaf_stored(p, i) {
+        .Inline { at, len } => p[at..at + len]
+        .Long { head, len } => src.long(head, len)?
+    }
+}
+
+/// The leaf that covers `key`.
+@inline
+priv fn tree_leaf<S: PageSource + ?Discard>(src: S, root: u64, key: [u8]) -> [u8] from { src } fails { Error } {
+    let r = root
+    let p = src.node(r)?
+    while page_level(p) > 0 {
+        let level = page_level(p)
+        r = branch_child(p, branch_find(p, key))
+        p = src.node(r)?
+        check_level(p, r, .Some(level))?
+    }
+    p
+}
+
+priv fn tree_get<S: PageSource + ?Discard>(src: S, t: Tree, key: [u8]) -> Option<[u8]> from { src } fails { Error } {
+    if t.root == NO_REF { return .None }
+    let p = tree_leaf(src, t.root, key)?
+    let spot = node_find(p, key)
+    if !spot.hit { return .None }
+    .Some(leaf_value(src, p, spot.at)?)
+}
+
+priv fn tree_contains<S: PageSource + ?Discard>(src: S, t: Tree, key: [u8]) -> bool fails { Error } {
+    if t.root == NO_REF { return false }
+    node_find(tree_leaf(src, t.root, key)?, key).hit
+}
+
+/// A place in a tree: the page and cell (or child) at each level, root first. In the leaf, the
+/// index is that of the next entry going forward, so it may be one past the last.
+priv struct Walk { at: Vec<(u64, u64)> }
+
+/// Goes to the first entry not below `key`, or past it when `after` is set and the key is there.
+priv fn walk_seek<S: PageSource + ?Discard>(mut w: Walk, src: S, t: Tree, key: [u8], after: bool) fails { Error } {
+    w.at.clear()
+    if t.root == NO_REF { return }
+    let r = t.root
+    let above: Option<u8> = .None
+    loop {
+        let p = src.node(r)?
+        check_level(p, r, above)?
+        if page_level(p) == 0 {
+            let spot = node_find(p, key)
+            w.at.push((r, if spot.hit && after { spot.at + 1 } else { spot.at }))
+            break
+        }
+        let child = branch_find(p, key)
+        w.at.push((r, child))
+        above = .Some(page_level(p))
+        r = branch_child(p, child)
+    }
+}
+
+/// Goes before the first entry, or after the last one when `end` is set.
+priv fn walk_edge<S: PageSource + ?Discard>(mut w: Walk, src: S, t: Tree, end: bool) fails { Error } {
+    w.at.clear()
+    if t.root != NO_REF { walk_down(mut w, src, t.root, .None, end)? }
+}
+
+/// Extends the path from `top` to the first leaf below it, or the last. `over` is the level of the
+/// branch above `top`, if there is one.
+priv fn walk_down<S: PageSource + ?Discard>(mut w: Walk, src: S, top: u64, over: Option<u8>, end: bool) fails { Error } {
+    let r = top
+    let above = over
+    loop {
+        let p = src.node(r)?
+        check_level(p, r, above)?
+        let last = if end { node_count(p) } else { 0 }
+        w.at.push((r, last))
+        if page_level(p) == 0 { break }
+        above = .Some(page_level(p))
+        r = branch_child(p, last)
+    }
+}
+
+/// Steps over the next entry and answers its leaf and cell, or `.None` at the end.
+priv fn walk_next<S: PageSource + ?Discard>(mut w: Walk, src: S) -> Option<(u64, u64)> fails { Error } {
+    loop {
+        let depth = w.at.len()
+        if depth == 0 { return .None }
+        let (r, i) = w.at[depth - 1]
+        let p = src.node(r)?
+        if i < node_count(p) {
+            w.at[depth - 1].1 = i + 1
+            return .Some((r, i))
+        }
+        // This leaf is done: climb to the nearest branch with another child, then back down.
+        let up = depth - 1
+        loop {
+            if up == 0 { return .None }
+            up -= 1
+            let (b, child) = w.at[up]
+            let parent = src.node(b)?
+            if child < node_count(parent) {
+                w.at.truncate(up + 1)
+                w.at[up].1 = child + 1
+                walk_down(mut w, src, branch_child(parent, child + 1), .Some(page_level(parent)), false)?
+                break
+            }
+        }
+    }
+}
+
+/// Steps back over the previous entry and answers its leaf and cell, or `.None` at the start.
+priv fn walk_prev<S: PageSource + ?Discard>(mut w: Walk, src: S) -> Option<(u64, u64)> fails { Error } {
+    loop {
+        let depth = w.at.len()
+        if depth == 0 { return .None }
+        let (r, i) = w.at[depth - 1]
+        if i > 0 {
+            w.at[depth - 1].1 = i - 1
+            return .Some((r, i - 1))
+        }
+        let up = depth - 1
+        loop {
+            if up == 0 { return .None }
+            up -= 1
+            let (b, child) = w.at[up]
+            if child > 0 {
+                let parent = src.node(b)?
+                w.at.truncate(up + 1)
+                w.at[up].1 = child - 1
+                walk_down(mut w, src, branch_child(parent, child - 1), .Some(page_level(parent)), true)?
+                break
+            }
+        }
+    }
+}
