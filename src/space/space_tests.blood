@@ -1,0 +1,139 @@
+namespace bloodykv
+
+/// A snapshot's data pages, for checking that nobody reuses them too early.
+priv struct T_Snapshot { txn: u64, used: PageSet }
+
+priv fn t_clone_set(s: PageSet) -> PageSet {
+    PageSet { words: s.words.clone(), count: s.count, low: s.low, no_run: s.no_run }
+}
+
+/// Free and pending pages together: everything the newest snapshot does not refer to.
+priv fn t_unreferenced(s: Space) -> Vec<Run> fails { Error } { space_unreferenced(s, [], s.page_count)? }
+
+priv fn t_random_run(mut rng: std.rand.Rng, s: PageSet) -> Option<Run> {
+    if s.count == 0 { return .None }
+    let runs = pageset_runs(s)
+    let r = runs[rng.below(runs.len())]
+    let skip = rng.below(r.len)
+    .Some(Run { start: r.start + skip, len: 1 + rng.below(std.num.min(4, r.len - skip)) })
+}
+
+test "the allocator never reuses a page a snapshot still needs, and its log replays exactly" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let page_size: u64 = 4096
+    // A small tail makes the log spill into pages and restart often.
+    let tail_room: u64 = 64
+    let space = space_new()
+    let image: Vec<u8> = Vec.filled(2 * page_size, 0)
+    let used = pageset_new()
+    let snapshots: Vec<T_Snapshot> = [T_Snapshot { txn: 0, used: pageset_new() }]
+    let txn: u64 = 0
+    let settled: u64 = 0
+    let reader: Option<u64> = .None
+    let restarts: u64 = 0
+    for _ in 0u64..400 {
+        let next = txn + 1
+        let horizon = std.num.min(settled, reader ?? settled)
+        space_reclaim(mut space, horizon)?
+        snapshots.retain { s => s.txn >= horizon }
+        let before = t_unreferenced(space)?
+        let before_free = space.free.count
+        let claims = claims_new(space)
+        let mine = pageset_new()
+        let now = t_clone_set(used)
+        for _ in 0..1 + rng.below(12) {
+            match rng.below(5) {
+                0 | 1 | 2 => {
+                    let n = if rng.below(4) == 0 { 1 + rng.below(6) } else { 1 }
+                    let run = Run { start: space_take(mut space, mut claims, n)?, len: n }
+                    for s in snapshots { for p in run.start..run.start + n { assert !pageset_has(s.used, p) } }
+                    assert pageset_add(mut now, run) && pageset_add(mut mine, run)
+                }
+                3 => if t_random_run(mut rng, used) is .Some(run) {
+                    if pageset_remove(mut used, run) {
+                        assert pageset_remove(mut now, run)
+                        claims_retire(mut claims, run.start, run.len)
+                    }
+                }
+                _ => if t_random_run(mut rng, mine) is .Some(run) {
+                    assert pageset_remove(mut mine, run) && pageset_remove(mut now, run)
+                    space_return(mut space, mut claims, run.start, run.len)?
+                }
+            }
+        }
+        if rng.below(5) == 0 {
+            space_abandon(mut space, move claims)?
+            assert t_unreferenced(space)? == before && space.free.count == before_free
+            used = t_clone_set(snapshots[snapshots.len() - 1].used)
+        } else {
+            let plan = space_plan(mut space, mut claims, next, page_size, tail_room)?
+            if plan.chain.len() < space.chain.len() { restarts += 1 }
+            let head = if plan.chain.is_empty() { NO_REF } else { plan.chain[plan.chain.len() - 1] }
+            let meta = Meta {
+                page_size, txn: next, page_count: plan.page_count, catalog: 0, tables: 0,
+                log_head: head, log_pages: plan.chain.len(), base_pages: plan.base_pages, tail: plan.tail.clone(),
+            }
+            assert plan.tail.len() <= tail_room
+            for (number, page) in plan.pages {
+                for s in snapshots { assert !pageset_has(s.used, number) }
+                while image.len() < (number + 1) * page_size { image.push(0) }
+                let _ = std.slice.copy_bytes(mut image.slice_mut(number * page_size, (number + 1) * page_size), page)
+            }
+            while image.len() < plan.page_count * page_size { image.push(0) }
+            space_apply(mut space, move plan, next)?
+            let loaded = space_load(image, meta, txn)?
+            assert t_unreferenced(loaded)? == t_unreferenced(space)? && loaded.page_count == space.page_count
+            for batch in loaded.pending { assert batch.txn > txn }
+            used = now
+            for r in space.chain { assert !pageset_has(used, ref_number(r)) }
+            snapshots.push(T_Snapshot { txn: next, used: t_clone_set(used) })
+            settled = txn
+            txn = next
+            if rng.below(8) == 0 { reader = if reader.is_some() { .None } else { .Some(txn) } }
+        }
+        // Every page is accounted for exactly once.
+        assert runs_pages(t_unreferenced(space)?) + snapshots[snapshots.len() - 1].used.count
+            + space.chain.len() + FIRST_PAGE == space.page_count
+    }
+    assert restarts > 2
+}
+
+test "updating the same pages forever does not grow the file" {
+    let space = space_new()
+    let held: Vec<u64> = []
+    for txn in 1u64..500 {
+        space_reclaim(mut space, if txn > 2 { txn - 2 } else { 0 })?
+        let claims = claims_new(space)
+        for p in held { claims_retire(mut claims, p, 1) }
+        held.clear()
+        for _ in 0u64..10 { held.push(space_take(mut space, mut claims, 1)?) }
+        let plan = space_plan(mut space, mut claims, txn, 4096, meta_tail_room(4096))?
+        space_apply(mut space, move plan, txn)?
+    }
+    assert space.page_count < 2 + 10 * 4 + 12
+}
+
+test "a log that contradicts itself is refused" {
+    let cases: Vec<Vec<(u8, u64, u64)>> = [
+        [(OP_TXN, 1, 4)],
+        [(OP_BASE, 1, 4), (OP_ALLOC, 2, 1)],
+        [(OP_BASE, 1, 4), (OP_FREE, 2, 1), (OP_FREE, 2, 1)],
+        [(OP_BASE, 1, 4), (OP_FREE, 3, 2)],
+        [(OP_BASE, 1, 4), (OP_FREE, 0, 1)],
+        [(OP_BASE, 1, 4), (OP_TXN, 1, 4)],
+        [(OP_BASE, 1, 4), (OP_TXN, 2, 3)],
+        [(OP_BASE, 1, 4), (OP_BASE, 2, 4)],
+        [(OP_BASE, 1, 4), (9, 2, 1)],
+        [(OP_BASE, 1, 4), (OP_RETIRE, 2, std.u64.MAX)],
+    ]
+    for ops in cases {
+        let stream = std.bytes.Bytes.new()
+        for (op, a, b) in ops { log_push(mut stream, op, a, b) }
+        let r = replay_new(0)
+        assert !replay_stream(mut r, stream)
+    }
+    let r = replay_new(0)
+    assert !replay_stream(mut r, [OP_BASE, 1, 4, OP_FREE, 2])
+    let r = replay_new(0)
+    assert !replay_stream(mut r, [])
+}
