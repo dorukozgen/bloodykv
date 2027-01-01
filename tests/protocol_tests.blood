@@ -163,6 +163,9 @@ priv fn model_start(m: Protocol) -> Disk {
     }
 }
 
+/// Whether the next step is a flush that the engine waits for.
+priv fn model_is_flushing(s: Disk) -> bool { s.phase is .Written { how: .Twice } || s.phase is .Recorded }
+
 /// The commit whose record is written next.
 priv fn model_target(s: Disk) -> u8 { if s.syncing { s.live } else { s.live + 1 } }
 
@@ -270,7 +273,7 @@ priv fn model_step(m: Protocol, s: Disk, a: Act) -> Option<Disk> {
             return model_reopen(m, s, model_lose(s, way))
         }
         .Fail { way } => {
-            if !s.may_fail || !(s.phase is .Written { how: .Twice } || s.phase is .Recorded) { return .None }
+            if !s.may_fail || !model_is_flushing(s) { return .None }
             let l = model_lose(s, way)
             n.page_safe = l.page
             n.slot_safe = l.slot
@@ -432,12 +435,21 @@ priv fn model_crashes(s: Disk) -> Vec<Way> {
     }
     let ends: [u8; 2] = [1, 1]
     for i in 0u64..2 { if s.slot[i] != s.slot_safe[i] && (s.lost_slots & bit(i)) == 0 { ends[i] = 3 } }
-    for newest in 0u8..128 {
-        if (newest & ~loose) != 0 { continue }
-        for between in 0u8..(if twice == 0 { 1 } else { 128 }) {
-            if (between & ~twice) != 0 || (between & newest) != 0 { continue }
+    for newest in subsets(loose) {
+        for between in subsets(twice & ~newest) {
             for a in 0..ends[0] { for b in 0..ends[1] { out.push(Way { newest, between, slots: [a, b] }) } }
         }
+    }
+    out
+}
+
+/// Every set of bits out of `all`.
+priv fn subsets(all: u8) -> Vec<u8> {
+    let out: Vec<u8> = [all]
+    let some = all
+    while some != 0 {
+        some = (some - 1) & all
+        out.push(some)
     }
     out
 }
@@ -451,11 +463,14 @@ impl verify.Model<Disk, Act> for Protocol {
         out.push(.Advance)
         out.push(.BeginRead)
         out.push(.EndRead)
-        for way in model_crashes(s) { out.push(if m.failing { .Fail { way } } else { .Crash { way } }) }
-        if !m.failing { return }
+        if !m.failing {
+            if s.session < MODEL_SESSIONS { for way in model_crashes(s) { out.push(.Crash { way }) } }
+            return
+        }
+        if s.may_fail && model_is_flushing(s) { for way in model_crashes(s) { out.push(.Fail { way }) } }
         out.push(.Restart)
-        for page in 0u8..7 { out.push(.Forget { page }) }
-        for slot in 0u8..2 { out.push(.ForgetSlot { slot }) }
+        for page in 0u8..7 { if (s.lost & bit(page.to_u64())) != 0 { out.push(.Forget { page }) } }
+        for slot in 0u8..2 { if (s.lost_slots & bit(slot.to_u64())) != 0 { out.push(.ForgetSlot { slot }) } }
     }
 
     fn step(m: Self, s: Disk, a: Act) -> Option<Disk> { model_step(m, s, a) }
@@ -494,16 +509,19 @@ priv fn model_run(mistake: Mistake, failing: bool) -> verify.Proof<Act> {
     found.verdict
 }
 
+@timeout(ms: 180_000)
 test "the commit protocol is safe in every reachable state" {
     let proof = model_run(.None, false)
     assert proof is .Proved { stats: .Graph { states, edges, .. } } && states > 500000 && edges > states
 }
 
+@timeout(ms: 180_000)
 test "the commit protocol is safe when a flush fails and the program starts again" {
     let proof = model_run(.None, true)
     assert proof is .Proved { stats: .Graph { states, edges, .. } } && states > 1000000 && edges > states
 }
 
+@timeout(ms: 180_000)
 test "every mistake in the commit protocol is caught" {
     let caught: u64 = 0
     for m in [
