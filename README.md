@@ -62,19 +62,19 @@ Programs in C, and in other languages that can call C, use a small library with
 
 ## How fast it is
 
-Nanoseconds for each operation, with a million entries of 16 + 100 bytes that fit in memory; the median
-of five rounds on a laptop that ran on its battery.
+Nanoseconds for each operation, with a million entries of 16 + 100 bytes that fit in memory; the fastest
+of five rounds on a laptop.
 
 | | BloodyKV | LMDB | redb | SQLite | SurrealKV |
 |---|---:|---:|---:|---:|---:|
-| random lookup, 1 thread | 763 | 1,252 | 1,762 | 2,176 | 3,892 |
-| random lookup, 8 threads | 113 | 171 | 262 | 291 | 553 |
-| entry of a full scan | 63 | 46 | 73 | 213 | 265 |
-| random insert, all in one transaction | 1,189 | 1,972 | 3,686 | 4,992 | 6,684 |
-| one update for each durable commit, two flushes | 732,000 | 634,000 | - | - | - |
-| one update for each durable commit, one flush | 350,000 | - | 506,000 | 481,000 | 361,000 |
-| the same from 8 threads, two flushes | 597,000 | 707,000 | - | - | - |
-| the same from 8 threads, one flush | 356,000 | - | 503,000 | 774,000 | 79,000 |
+| random lookup, 1 thread | 423 | 667 | 898 | 1,072 | 1,706 |
+| random lookup, 8 threads | 56 | 95 | 172 | 180 | 586 |
+| entry of a full scan | 30 | 23 | 60 | 95 | 161 |
+| random insert, all in one transaction | 627 | 979 | 1,844 | 2,593 | 3,756 |
+| one update for each durable commit, two flushes | 409,000 | 391,000 | - | - | - |
+| one update for each durable commit, one flush | 211,000 | - | 236,000 | 263,000 | 262,000 |
+| the same from 8 threads, two flushes | 450,000 | 443,000 | - | - | - |
+| the same from 8 threads, one flush | 258,000 | - | 263,000 | 400,000 | 46,000 |
 
 SurrealKV is the only one of these that lets several threads write at the same time, and share a flush.
 

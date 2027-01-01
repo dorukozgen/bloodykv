@@ -1,7 +1,8 @@
 """Turns the JSON lines of the benchmark programs into a Markdown table, one column per engine.
 
 Usage: python3 table.py FILE...
-Lines of repeated runs are combined by taking the median.
+Of several runs, the fastest counts, for each workload by itself: whatever else a machine and its disk do can
+only make an engine slower. Sizes are medians.
 """
 import json
 import statistics
@@ -33,8 +34,11 @@ def main() -> None:
         for w in workloads:
             print(f"| {w} | " + " | ".join(cell(runs[w].get(e, [])) for e in engines) + " |")
 
+    def fastest(rows: list[dict]) -> dict:
+        return min(rows, key=lambda r: r["ns"] / max(r["ops"], 1))
+
     def ns_per_op(rows: list[dict]) -> float:
-        return statistics.median(r["ns"] / max(r["ops"], 1) for r in rows)
+        return fastest(rows)["ns"] / max(fastest(rows)["ops"], 1)
 
     def per_op(rows: list[dict]) -> str:
         if not rows:
@@ -44,8 +48,9 @@ def main() -> None:
         return f"{ns_per_op(rows) / 1000:,.0f} µs" if in_us else f"{ns_per_op(rows):,.0f}"
 
     def latency(rows: list[dict]) -> str:
-        p = [median(rows, k) for k in ("p50_ns", "p95_ns", "p99_ns")]
-        return "-" if p[0] is None else " / ".join(f"{v / 1000:,.0f}" for v in p if v is not None)
+        if not rows:
+            return "-"
+        return " / ".join(f"{fastest(rows)[k] / 1000:,.0f}" for k in ("p50_ns", "p95_ns", "p99_ns"))
 
     def written(rows: list[dict]) -> str:
         values = [r["bytes_written"] / r["ops"] for r in rows if "bytes_written" in r]

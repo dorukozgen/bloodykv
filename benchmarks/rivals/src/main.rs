@@ -552,13 +552,14 @@ fn main() -> Res<()> {
         other => return Err(format!("no engine called {other}").into()),
     };
     let out = Out(name);
+    // Closing again is not part of the time.
     let reopen = match name {
         "redb" => {
             let db = on_redb::Redb(redb::Database::create(&path)?);
             run(&db, &out, n, commits)?;
             drop(db);
             let t = Instant::now();
-            drop(redb::Database::open(&path)?);
+            let _db = redb::Database::open(&path)?;
             t.elapsed()
         }
         "lmdb" => {
@@ -566,7 +567,7 @@ fn main() -> Res<()> {
             run(&db, &out, n, commits)?;
             db.0.prepare_for_closing().wait();
             let t = Instant::now();
-            on_lmdb::open(&path)?.0.prepare_for_closing().wait();
+            let _db = on_lmdb::open(&path)?;
             t.elapsed()
         }
         "surrealkv" => {
@@ -574,14 +575,18 @@ fn main() -> Res<()> {
             run(&db, &out, n, commits)?;
             db.close()?;
             let t = Instant::now();
-            on_surrealkv::open(&path)?.close()?;
-            t.elapsed()
+            let db = on_surrealkv::open(&path)?;
+            let took = t.elapsed();
+            db.close()?;
+            took
         }
         _ => {
             let db = on_sqlite::Sqlite(path.clone());
             run(&db, &out, n, commits)?;
             let t = Instant::now();
-            rusqlite::Connection::open(&path)?.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get::<_, i64>(0))?;
+            // The file is only read with the first query.
+            let db = rusqlite::Connection::open(&path)?;
+            db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get::<_, i64>(0))?;
             t.elapsed()
         }
     };
