@@ -56,6 +56,22 @@ db.read { mut tx =>
 The [guide](docs/guide.md) covers the rest: explicit transactions, savepoints, durability, errors
 and what to watch out for. [`examples/`](examples/) has complete programs.
 
+## How fast it is
+
+Nanoseconds for each operation, with a million entries of 16 + 100 bytes that fit in memory; the median
+of three rounds on a laptop.
+
+| | BloodyKV | LMDB | redb | SQLite |
+|---|---:|---:|---:|---:|
+| random lookup, 1 thread | 481 | 703 | 953 | 1,326 |
+| random lookup, 8 threads | 80 | 119 | 271 | 319 |
+| entry of a full scan | 37 | 35 | 94 | 159 |
+| random insert, all in one transaction | 839 | 1,424 | 2,314 | 2,923 |
+| one update for each durable commit | 478,000 | 465,000 | 284,000 | 306,000 |
+
+[The whole table](benchmarks/README.md) comes with the programs to repeat it, what the numbers mean and
+what they leave out, such as databases larger than memory.
+
 ## Looking into a file
 
 ```sh
