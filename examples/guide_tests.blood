@@ -1,0 +1,58 @@
+/// The code in docs/guide.md and README.md, so that it goes on compiling and doing what it says.
+namespace bloodykv_examples.guide
+
+priv fn fill(mut tx: bloodykv.WriteTx) needs { std.sys.Fs } fails { bloodykv.Error } {
+    let t = tx.ensure_table("orders")?
+    for day in ["01", "02", "03"] { let _ = tx.insert(t, "order/2027/$day", b"1")? }
+}
+
+priv fn load(mut tx: bloodykv.WriteTx, t: bloodykv.Table) needs { std.sys.Fs } fails { bloodykv.Error } {
+    tx.insert_new(t, b"new", b"1")?
+    tx.insert_new(t, b"new", b"2")?
+}
+
+priv fn long_form(db: bloodykv.Database) -> u64 needs { std.sys.Fs } fails { bloodykv.Error } {
+    let tx = db.begin_write()?
+    if (try fill(mut tx)) is .Err(e) {
+        tx.rollback()
+        fail e
+    }
+    let version = tx.commit()?
+    version
+}
+
+priv fn count(mut r: bloodykv.Range) -> u64 fails { bloodykv.Error } {
+    let n: u64 = 0
+    while r.next()? is .Some(e) { if e.value.len() > 0 { n += 1 } }
+    n
+}
+
+test "transactions in the guide" {
+    provide { std.sys.MemFs } {
+        let db = bloodykv.Database.open("/app.bkv")?
+        defer { let _ = try bloodykv.Database.close(move db) }
+        assert long_form(db)? == 2
+        let total = db.write { mut tx =>
+            let t = tx.open_table("orders")?
+            let _ = tx.insert(t, b"order/2028/01", b"1")?
+            tx.len(t)?
+        }?
+        assert total == 4
+        db.write { mut tx =>
+            let t = tx.open_table("orders")?
+            let before = tx.savepoint()?
+            if (try load(mut tx, t)).is_err() { tx.restore(before)? }
+            assert tx.len(t)? == 4 && !tx.update(t, b"new", b"1")?
+        }?
+        db.read { mut tx =>
+            let t = tx.open_table("orders")?
+            let r = tx.range(t, .Included { key: b"a" }, .Excluded { key: b"p" })?
+            assert count(mut r)? == 4
+            let r = tx.prefix(t, b"order/2027/")?
+            assert count(mut r)? == 3
+            let r = tx.iter(t)?
+            assert r.next_back()? is .Some(e) && e.key.eq(b"order/2028/01")
+        }?
+        assert db.stats()?.readers == 0
+    }
+}

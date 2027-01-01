@@ -1,0 +1,213 @@
+/// A small tool for looking into a BloodyKV file, checking it and making a compact copy of it.
+namespace bloodykv_cli
+
+priv const USAGE: str = """
+    usage: bloodykv COMMAND FILE [ARGUMENTS]
+
+      info FILE                    how the database uses its file, and its tables
+      verify FILE                  read and check every page
+      get FILE TABLE KEY           print a value
+      scan FILE TABLE [PREFIX]     print entries whose key starts with PREFIX, or all
+      put FILE TABLE KEY VALUE     set a value, creating the table and the file if needed
+      remove FILE TABLE KEY        remove a key
+      drop FILE TABLE              remove a table
+      compact FILE NEW             write a compact copy to NEW
+
+    Keys and values are bytes. In arguments and in the output of scan, \\xNN stands for the byte
+    with hexadecimal value NN, and \\\\ for a backslash.
+
+    """
+
+/// What to tell the caller and the shell.
+priv enum Problem { Usage, Missing { what: str }, Failed { error: bloodykv.Error }, Output }
+
+priv fn fail_with(e: bloodykv.Error) -> Problem { .Failed { error: e } }
+
+/// The bytes `text` stands for, or `.None` if it has a broken escape.
+priv fn unescape(text: str) -> Option<Vec<u8>> {
+    let b: [u8] = text
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '\\' { out.push(b[i]); i += 1; continue }
+        if i + 1 < b.len() && b[i + 1] == '\\' { out.push('\\'); i += 2; continue }
+        if i + 3 >= b.len() || b[i + 1] != 'x' { return .None }
+        let high = hex_digit(b[i + 2])?
+        let low = hex_digit(b[i + 3])?
+        out.push(high * 16 + low)
+        i += 4
+    }
+    .Some(out)
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - '0') }
+    else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) }
+    else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) }
+    else { .None }
+}
+
+priv fn escape(bytes: [u8], mut out: std.bytes.Bytes) {
+    let digits: [u8] = b"0123456789abcdef"
+    for b in bytes {
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b >= 32 && b < 127 {
+            out.push_byte(b)
+        } else {
+            out.push_str("\\x")
+            out.push_byte(digits[(b >> 4).to_u64()])
+            out.push_byte(digits[(b & 15).to_u64()])
+        }
+    }
+}
+
+priv fn print(text: [u8]) needs { std.sys.Stdio } fails { Problem } {
+    if (try std.sys.Stdio.write_out(text)).is_err() { fail Problem.Output }
+}
+
+priv fn bytes_argument(text: str) -> Vec<u8> fails { Problem } {
+    let .Some(b) = unescape(text) else { fail Problem.Usage }
+    b
+}
+
+/// Runs one command. Answers the exit status.
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match (try command(args)) {
+        .Ok(_) => 0
+        .Err(.Usage) => { std.sys.Stdio.eprintln(USAGE.trim()); 2 }
+        .Err(.Missing { what }) => { std.sys.Stdio.eprintln("bloodykv: no such $what"); 1 }
+        .Err(.Failed { error }) => { std.sys.Stdio.eprintln("bloodykv: ${describe(error)}"); 1 }
+        .Err(.Output) => 1
+    }
+}
+
+priv fn describe(e: bloodykv.Error) -> str {
+    match e {
+        .NotFound => "there is no file there"
+        .Exists => "a file is already there"
+        .Locked => "the database is open elsewhere"
+        .NotADatabase => "this is not a BloodyKV database"
+        .TableNotFound => "there is no such table"
+        .UnsupportedFormat { version, features } => "written by another version of BloodyKV (format $version, features $features)"
+        .Corrupt { page, damage } => "page $page is damaged (${damage})"
+        .DiskFull => "the disk is full"
+        other => "$other"
+    }
+}
+
+priv fn command(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    if args.len() < 2 { fail Problem.Usage }
+    let name: str = args[0].clone()
+    let n = args.len() - 2
+    let fits = match name {
+        "info" | "verify" => n == 0
+        "get" | "remove" => n == 2
+        "scan" => n == 1 || n == 2
+        "put" => n == 3
+        "drop" | "compact" => n == 1
+        _ => false
+    }
+    if !fits { fail Problem.Usage }
+    let options = bloodykv.Options { create: name == "put" }
+    let db = try { bloodykv.Database.open_with(args[1], options)? } catch { e => fail fail_with(e) }
+    let done = try dispatch(db, name, args[2..])
+    let closed = try bloodykv.Database.close(move db)
+    done?
+    if closed is .Err(e) { fail fail_with(e) }
+}
+
+priv fn dispatch(db: bloodykv.Database, name: str, args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    match name {
+        "info" => info(db)?
+        "verify" => verify(db)?
+        "get" => get(db, args[0], bytes_argument(args[1])?)?
+        "scan" => {
+            let prefix: Vec<u8> = []
+            if args.len() > 1 { prefix = bytes_argument(args[1])? }
+            scan(db, args[0], prefix)?
+        }
+        "put" => put(db, args[0], bytes_argument(args[1])?, bytes_argument(args[2])?)?
+        "remove" => remove(db, args[0], bytes_argument(args[1])?)?
+        "drop" => {
+            let r = try db.write { mut tx => tx.drop_table(args[0])? }
+            if r is .Err(e) { fail fail_with(e) }
+        }
+        _ => if (try db.compact_into(args[0])) is .Err(e) { fail fail_with(e) }
+    }
+}
+
+priv fn info(db: bloodykv.Database) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let s = try { db.stats()? } catch { e => fail fail_with(e) }
+    let out = "commit       ${s.version}\npage size    ${s.page_size}\nfile         ${s.file_bytes} bytes\n"
+    out.push("pages        ${s.pages}: ${s.free_pages} free, ${s.pending_pages} pending, ${s.log_pages} in the log\n")
+    out.push("tables       ${s.tables}\n")
+    print(out)?
+    let tables = try db.read { mut tx =>
+        let lines = ""
+        for name in tx.table_names()? {
+            let t = tx.open_table(name)?
+            let c = tx.table_stats(t)?
+            lines.push("\n$name\n  entries    ${c.entries}\n  height     ${c.height}\n")
+            lines.push("  pages      ${c.leaf_pages} leaves, ${c.branch_pages} branches, ${c.value_pages} for ${c.long_values} long values\n")
+            let pages = c.leaf_pages + c.branch_pages
+            if pages > 0 { lines.push("  fill       ${c.used_bytes * 100 / (pages * s.page_size)}%\n") }
+        }
+        lines
+    }
+    match tables { .Ok(lines) => print(lines)?, .Err(e) => fail fail_with(e) }
+}
+
+priv fn verify(db: bloodykv.Database) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let r = try { db.verify()? } catch { e => fail fail_with(e) }
+    print("ok: commit ${r.version}, ${r.tables} tables, ${r.entries} entries, ${r.pages} pages\n")?
+}
+
+priv fn get(db: bloodykv.Database, table: str, key: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let found = try db.read { mut tx =>
+        let t = tx.open_table(table)?
+        match tx.get(t, key)? { .Some(v) => Option.Some(v.to_vec()), .None => Option<Vec<u8>>.None }
+    }
+    match found {
+        .Ok(.Some(v)) => { print(v)?; print("\n")? }
+        .Ok(.None) => fail Problem.Missing { what: "key" }
+        .Err(e) => fail fail_with(e)
+    }
+}
+
+/// Prints in portions, so that a large table needs little memory.
+priv fn scan(db: bloodykv.Database, table: str, prefix: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let done = try db.read { mut tx =>
+        let t = tx.open_table(table)?
+        let out = std.bytes.Bytes.new()
+        let r = tx.prefix(t, prefix)?
+        let open = true
+        while open && r.next()? is .Some(e) {
+            escape(e.key, mut out)
+            out.push_str("\t")
+            escape(e.value, mut out)
+            out.push_str("\n")
+            if out.len() > 65536 { open = (try print(out)).is_ok(); out.clear() }
+        }
+        open && (try print(out)).is_ok()
+    }
+    match done { .Ok(true) => (), .Ok(false) => fail Problem.Output, .Err(e) => fail fail_with(e) }
+}
+
+priv fn put(db: bloodykv.Database, table: str, key: [u8], value: [u8]) needs { std.sys.Fs } fails { Problem } {
+    let r = try db.write { mut tx =>
+        let t = tx.ensure_table(table)?
+        let _ = tx.insert(t, key, value)?
+    }
+    if r is .Err(e) { fail fail_with(e) }
+}
+
+priv fn remove(db: bloodykv.Database, table: str, key: [u8]) needs { std.sys.Fs } fails { Problem } {
+    let r = try db.write { mut tx =>
+        let t = tx.open_table(table)?
+        tx.remove(t, key)?
+    }
+    match r { .Ok(true) => (), .Ok(false) => fail Problem.Missing { what: "key" }, .Err(e) => fail fail_with(e) }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } { run(std.os.args()) }

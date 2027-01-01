@@ -1,0 +1,34 @@
+/// The shortest useful program: open a database, change it, read it.
+///
+///     blood run bloodykv_examples.quickstart.main
+namespace bloodykv_examples.quickstart
+
+pub fn greet(path: str) -> str needs { std.sys.Fs } fails { bloodykv.Error } {
+    let db = bloodykv.Database.open(path)?
+    defer { let _ = try bloodykv.Database.close(move db) }
+
+    // Everything in the block is stored, or nothing is.
+    db.write { mut tx =>
+        let users = tx.ensure_table("users")?
+        let _ = tx.insert(users, b"user:1", b"Alice")?
+        let _ = tx.insert(users, b"user:2", b"Bob")?
+    }?
+
+    // A snapshot: nobody can change what it sees.
+    db.read { mut tx =>
+        let users = tx.open_table("users")?
+        let text = ""
+        let all = tx.prefix(users, b"user:")?
+        while all.next()? is .Some(e) {
+            text.push("${std.text.from_utf8_lossy(e.key)} is ${std.text.from_utf8_lossy(e.value)}\n")
+        }
+        text
+    }?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match (try greet("quickstart.bkv")) {
+        .Ok(text) => if (try std.sys.Stdio.write_out(text)).is_ok() { 0 } else { 1 }
+        .Err(e) => { std.sys.Stdio.eprintln("quickstart: $e"); 1 }
+    }
+}

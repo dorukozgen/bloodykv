@@ -1,0 +1,9 @@
+/// `bloodykv_examples`: small programs that use BloodyKV the way an application would.
+Package {
+    name: "bloodykv_examples"
+    version: "0.1.0"
+    src: "."
+    entry: "bloodykv_examples.quickstart.main"
+    caps: [.Env, .Fs, .Scheduler, .Stdio]
+    deps: [Dep { name: "bloodykv", caps: [.Fs] }]
+}
