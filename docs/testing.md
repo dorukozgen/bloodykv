@@ -62,6 +62,10 @@ of the 645,827 states it can reach. In a second run with 1,145,156 states, a flu
 stopped, and starts again on a system that kept running. Fourteen ways of getting the protocol wrong are
 checked to be caught.
 
+**Platforms and sanitizers.** CI runs the tests on Linux on x86-64 and arm64 and on macOS on arm64. On
+Linux it also runs them under the address and undefined behavior sanitizers, and the tests with threads
+under the thread sanitizer.
+
 ## Power loss
 
 `tests/crash_disk_tests.blood` puts a layer between the engine and the file system that records
@@ -137,4 +141,4 @@ which pages would be expected, with garbage in all others, and finds this mistak
 - Real power failures. The model is stricter than most disks, but it is a model. Pulling the plug on
   real hardware is part of what has to happen before anyone should call this ready for production.
 - Files larger than memory, and runs of days instead of minutes.
-- Systems other than Linux on x86-64.
+- Windows, and macOS on Intel processors.

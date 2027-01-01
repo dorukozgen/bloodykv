@@ -12,7 +12,7 @@ lose or damage data stops everything else.
 | [4. Snapshots and concurrency](#phase-4-snapshots-and-concurrency) | done |
 | [5. Developer experience](#phase-5-developer-experience) | in progress |
 | [6. Performance](#phase-6-performance) | in progress |
-| [7. Ecosystem](#phase-7-ecosystem) | planned |
+| [7. Ecosystem](#phase-7-ecosystem) | in progress |
 | [Production readiness](#production-readiness) | planned |
 
 ## Phase 0: research and feasibility
@@ -71,7 +71,7 @@ lose or damage data stops everything else.
 ## Phase 7: ecosystem
 
 - [ ] A C interface with opaque handles and explicit ownership, and bindings on top of it.
-- [ ] Continuous tests on arm64 and on macOS.
+- [x] Continuous tests on arm64 and on macOS.
 - [ ] A page source for WebAssembly, where files cannot be mapped.
 
 ## Production readiness

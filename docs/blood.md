@@ -70,8 +70,8 @@ it could not.
 
 | | State |
 |---|---|
-| Linux x86-64 | developed and tested here |
-| Linux arm64, macOS arm64 | should work: every call the engine makes exists there, and mappings are renewed where they need to be. Not tested. |
+| Linux x86-64 | developed and measured here; CI runs every check there |
+| Linux arm64, macOS arm64 | CI runs the whole test suite there. Never measured, and not in real use. |
 | Windows | not tested; Blood itself calls its support experimental |
 | WebAssembly | not possible yet: files cannot be mapped. It needs a source of pages that reads them, behind the same `PageSource` trait. |
 
