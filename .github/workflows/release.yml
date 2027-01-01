@@ -14,7 +14,7 @@ on:
       - .github/actions/blood/**
       - tools/archive.py
       - tests/package.py
-      - examples/quickstart.blood
+      - README.md
       - tools/cli/**
       - bindings/c/**
       - docs/c.md

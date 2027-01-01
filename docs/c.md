@@ -226,4 +226,4 @@ right after the call, and in the same thread: every other call replaces the answ
 - **Long transactions** should close their ranges with `bkv_close_range`, and open each table only once. Both take
   memory until the transaction ends.
 - **What is missing here**: savepoints, statistics, verification and compact copies. The command-line tool has the
-  last three: see the [README](../README.md#looking-into-a-file).
+  last three: see the [README](../README.md#command-line-tool).
