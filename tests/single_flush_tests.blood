@@ -218,3 +218,55 @@ test "sessions that share the last number flush twice" {
         }
     }
 }
+
+/// What a program does between giving up a transaction and the next commit, which has its number.
+@derive(Copy, Eq, Show)
+priv enum T_Between { Nothing, Commit, Sync, EmptyCommit }
+
+/// Makes a deferred commit, gives up a transaction that wrote a page, does something in `between` and
+/// makes a commit with a single flush. Answers the newest version that was durable before it.
+priv fn t_give_up_and_go_on(r: Recorder, between: T_Between) -> u64 needs { std.sys.Fs } fails { Error } {
+    let db = Database.open(DISK_PATH)?
+    defer { let _ = try Database.close(move db) }
+    let durable = t_put_one(db, "a", "1", .Immediate)?
+    let deferred = t_put_one(db, "a", "2", .Deferred)?
+    let tx = db.begin_write()?
+    // A savepoint writes what has changed so far.
+    let wrote = try { let t = tx.open_table("t")?; let _ = tx.insert(t, b"a", b"given up")?; let _ = tx.savepoint()? }
+    tx.rollback()
+    assert wrote.is_ok()
+    match between {
+        .Nothing => ()
+        .Commit => durable = t_put_one(db, "a", "3", .Immediate)?
+        .Sync => { db.sync()?; durable = deferred }
+        .EmptyCommit => { let tx = db.begin_write()?; durable = tx.commit()? }
+    }
+    t_promise(r, durable)
+    let _ = t_put_one(db, "a", "4", .SingleFlush)?
+    durable
+}
+
+test "a page of a transaction that was given up does not pass for one of the next commit" {
+    provide { std.sys.MemFs } {
+        for between in [T_Between.Nothing, .Commit, .Sync, .EmptyCommit] {
+            let r = t_recorder(DiskFault { at: 0, code: 0 })
+            provide { std.sys.MemFs, RecordedFs(r) } {
+                let ran = try t_give_up_and_go_on(r, between)
+                assert ran.is_ok()
+            }
+            let ops = t_recorded(move r)
+            // The power fails when the record of the last commit is written and not flushed.
+            let last: u64 = 0
+            for i in 0..ops.len() { if ops[i] is .Write { at, .. } && at < 2 * 4096 { last = i } }
+            let p = Platter { safe: [], loose: [], promised: 0 }
+            for op in ops.view_of()[..last + 1] { t_advance(mut p, op) }
+            let rng = std.rand.seeded(1)
+            for _ in 0u64..100 {
+                std.sys.Fs.write("/check.bkv", t_crash(p, mut rng, 4))?
+                let db = Database.open("/check.bkv")?
+                defer { let _ = try Database.close(move db) }
+                assert db.verify()?.version >= p.promised
+            }
+        }
+    }
+}

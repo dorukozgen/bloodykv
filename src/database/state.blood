@@ -37,8 +37,9 @@ priv struct Writer {
     recorded: bool
     /// What was written since the newest durable commit, without what was written ahead of a commit.
     unflushed_bytes: u64
-    /// Whether some place was written twice with the same stamp since then, or the log does not
-    /// say what was written.
+    /// Whether some place may have been written twice with the same stamp since then, or the log does
+    /// not say what was written. A transaction that was given up after it wrote something sets this as
+    /// well, because the next one has the same number. Then only a commit of its own clears it.
     unclear: bool
 }
 

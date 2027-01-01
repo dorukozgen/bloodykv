@@ -93,7 +93,9 @@ priv fn tx_store(mut tx: WriteTx, how: Durability) -> bool needs { std.sys.Fs } 
         .Err(error) => fail NotStored { error, poison: false }
         .Ok(.Some(plan)) => plan
         .Ok(.None) => {
-            // Nothing new, but earlier deferred commits may still have to be made durable.
+            // Nothing new, but earlier deferred commits may still have to be made durable. That takes no
+            // number of its own. So if a transaction was given up after them, the next one still has the
+            // number in its pages, and `unclear` stays as it is.
             if !(how is .Deferred) && tx.durable < tx.live.txn {
                 let single = how is .SingleFlush && tx_may_skip_flush(tx)
                 let chain = tx.work.space.chain.clone()
@@ -113,6 +115,7 @@ priv fn tx_store(mut tx: WriteTx, how: Durability) -> bool needs { std.sys.Fs } 
         let single = how is .SingleFlush && tx_may_skip_flush(tx)
         let record = tx_record(tx, next, plan.chain.clone(), plan.base_pages, plan.tail, single)
         tx_make_durable(mut tx, record)?
+        tx.unclear = false
     }
     if (try space_apply(mut tx.work.space, move plan, next.txn, tx.work.durable)) is .Err(error) { fail NotStored { error, poison: true } }
     tx.live = next
@@ -186,7 +189,6 @@ priv fn tx_make_durable(mut tx: WriteTx, record: Meta) needs { std.sys.Fs } fail
     tx.durable_pages = record.page_count
     tx.recorded = true
     tx.unflushed_bytes = 0
-    tx.unclear = false
 }
 
 priv fn tx_publish(tx: WriteTx) {
