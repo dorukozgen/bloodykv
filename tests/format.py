@@ -17,6 +17,9 @@ from collections.abc import Iterator
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SAMPLES = 60
+# What the samples have to have between them.
+EVERYTHING = {"branches", "leaves", "long values", "log pages", "single-flush commits"}
+EVERYTHING |= {f"pages of {size} bytes" for size in (4096, 8192, 65536)}
 
 MASK = (1 << 64) - 1
 P1, P2, P3, P4, P5 = (
@@ -328,12 +331,10 @@ def main() -> None:
             except Bad as why:
                 print(f"sample {runs[run]}: {why}")
                 failed = True
-    expected = {"branches", "leaves", "long values", "log pages", "single-flush commits"}
-    expected |= {f"pages of {size} bytes" for size in (4096, 8192, 65536)}
     if failed:
         sys.exit(1)
-    if expected - special:
-        sys.exit(f"no sample has {', '.join(sorted(expected - special))}")
+    if EVERYTHING - special:
+        sys.exit(f"no sample has {', '.join(sorted(EVERYTHING - special))}")
     print(f"ok: {SAMPLES} databases, with {', '.join(sorted(special))}")
 
 

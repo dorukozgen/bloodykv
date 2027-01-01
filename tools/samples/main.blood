@@ -28,11 +28,13 @@ priv fn value_for(table: u64, mut rng: std.rand.Rng) -> Vec<u8> {
     [((first + i) % 256).to_u8() for i in 0..len]
 }
 
-priv fn change(mut tx: bloodykv.WriteTx, mut rng: std.rand.Rng, longest: u64) needs { std.sys.Fs } fails { bloodykv.Error } {
-    let steps = if rng.below(8) == 0 { rng.below(3_000) } else { 1 + rng.below(12) }
-    let table = rng.below(TABLES.len())
+/// Changes some entries. If `quiet`, only a few small ones.
+priv fn change(mut tx: bloodykv.WriteTx, mut rng: std.rand.Rng, longest: u64, quiet: bool) needs { std.sys.Fs } fails { bloodykv.Error } {
+    let steps = if quiet { 1 + rng.below(4) } else if rng.below(8) == 0 { rng.below(3_000) } else { 1 + rng.below(12) }
+    let tables = if quiet { 2 } else { TABLES.len() }
+    let table = rng.below(tables)
     for _ in 0..steps {
-        if rng.below(10) == 0 { table = rng.below(TABLES.len()) }
+        if rng.below(10) == 0 { table = rng.below(tables) }
         let t = tx.ensure_table(TABLES[table])?
         let key = key_for(table, mut rng, longest)
         if rng.below(3) == 0 { let _ = tx.remove(t, key)? } else { let _ = tx.insert(t, key, value_for(table, mut rng))? }
@@ -40,14 +42,15 @@ priv fn change(mut tx: bloodykv.WriteTx, mut rng: std.rand.Rng, longest: u64) ne
     if rng.below(40) == 0 && tx.has_table(TABLES[table])? { tx.drop_table(TABLES[table])? }
 }
 
-priv fn history(db: bloodykv.Database, mut rng: std.rand.Rng) needs { std.sys.Fs } fails { bloodykv.Error } {
+/// A quiet history has many commits that change little, so that the free-space log gets long in a small file.
+priv fn history(db: bloodykv.Database, mut rng: std.rand.Rng, quiet: bool) needs { std.sys.Fs } fails { bloodykv.Error } {
     let longest = bloodykv.max_key_len(db.stats()?.page_size)
-    for _ in 0..1 + rng.below(40) {
+    for _ in 0..if quiet { 100 + rng.below(200) } else { 1 + rng.below(40) } {
         let tx = db.begin_write()?
-        let changed = try change(mut tx, mut rng, longest)
+        let changed = try change(mut tx, mut rng, longest, quiet)
         if changed is .Err(e) { tx.rollback(); fail e }
         if rng.below(10) == 0 { tx.rollback(); continue }
-        let _ = tx.commit_with(match rng.below(5) { 0 => .Immediate, 1 | 2 => .Deferred, _ => .SingleFlush })?
+        let _ = tx.commit_with(match rng.below(if quiet { 50 } else { 5 }) { 0 => .Immediate, 1 | 2 => .SingleFlush, _ => .Deferred })?
     }
 }
 
@@ -87,10 +90,11 @@ priv fn sample(dir: str, seed: u64) needs { std.sys.Fs } fails { bloodykv.Error,
         page_size: sizes[rng.below(4)], max_dirty_bytes: if rng.below(3) == 0 { 100_000 } else { 1 << 28 },
     }
     let path = "$dir/$seed.bkv"
+    let quiet = rng.below(6) == 0
     let text = std.bytes.Bytes.new()
     for _ in 0..1 + rng.below(3) {
         let db = bloodykv.Database.open_with(path, options)?
-        let ran = try { history(db, mut rng)?; listing(db)? }
+        let ran = try { history(db, mut rng, quiet)?; listing(db)? }
         let closed = try bloodykv.Database.close(move db)
         text = ran?
         closed?
