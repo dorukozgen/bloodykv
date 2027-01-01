@@ -34,12 +34,12 @@ static void check(int line, const char *what, bool holds) {
 }
 
 static void answers(int line, const char *call, int32_t want, int32_t got) {
-    /* Every other call replaces the record of a trap, so this comes first. */
-    const char *trap = bkv_last_trap_msg();
     checks++;
     if (got == want) return;
-    fprintf(stderr, "test.c:%d: %s\n  answered %d (%s), not %d (%s)\n  %s\n", line, call, (int)got,
-            bkv_message(got), (int)want, bkv_message(want), trap ? trap : "");
+    fprintf(stderr, "test.c:%d: %s\n  answered %d", line, call, (int)got);
+    /* On its own, because every other call replaces this text, and bkv_message is one. */
+    if (got == BKV_TRAPPED) fprintf(stderr, " (%s)", bkv_last_trap_msg());
+    fprintf(stderr, " (%s), not %d (%s)\n", bkv_message(got), (int)want, bkv_message(want));
     exit(1);
 }
 
@@ -96,8 +96,6 @@ static uint64_t next_random(uint64_t *state) {
 /* Lets the system fail, which only works where a program can put its own functions in place of the
    system's for a library that it loads. */
 #ifdef __linux__
-#include <sys/mman.h>
-#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #define CAN_FAIL
@@ -105,6 +103,35 @@ static uint64_t next_random(uint64_t *state) {
 /* How many flushes go well before all others fail; and whether the disk is full. */
 static atomic_int good_flushes = INT_MAX;
 static atomic_bool disk_full;
+
+/* Sanitizers bring their own memory. */
+#if defined(__GLIBC__) && !defined(SANITIZED)
+#define CAN_RUN_OUT
+extern void *__libc_malloc(size_t);
+extern void *__libc_calloc(size_t, size_t);
+extern void *__libc_realloc(void *, size_t);
+extern void *__libc_memalign(size_t, size_t);
+
+/* How many times this thread still gets memory before it is refused once; never if negative. */
+static _Thread_local long good_allocations = -1;
+static _Thread_local bool was_refused;
+
+static bool refused_memory(void) {
+    if (good_allocations < 0 || good_allocations-- > 0) return false;
+    was_refused = true;
+    errno = ENOMEM;
+    return true;
+}
+
+void *malloc(size_t size) { return refused_memory() ? NULL : __libc_malloc(size); }
+void *calloc(size_t count, size_t size) { return refused_memory() ? NULL : __libc_calloc(count, size); }
+void *realloc(void *old, size_t size) { return refused_memory() ? NULL : __libc_realloc(old, size); }
+int posix_memalign(void **result, size_t alignment, size_t size) {
+    if (refused_memory()) return ENOMEM;
+    *result = __libc_memalign(alignment, size);
+    return *result ? 0 : ENOMEM;
+}
+#endif
 
 int fdatasync(int fd) {
     if (good_flushes-- <= 0) {
@@ -247,6 +274,8 @@ static void test_tables(void) {
     ANSWERS(BKV_INVALID_HANDLE, bkv_clear(dropped));
     ANSWERS(BKV_INVALID_HANDLE, bkv_get(dropped, BYTES("a"), buffer, sizeof buffer, &value_len));
     ANSWERS(BKV_INVALID_HANDLE, bkv_next(range, buffer, 4, &key_len, buffer + 4, 4, &value_len));
+    ANSWERS(BKV_INVALID_HANDLE, bkv_prefix(dropped, NULL, 0, &range));
+    ANSWERS(BKV_INVALID_HANDLE, bkv_range(dropped, BKV_UNBOUNDED, NULL, 0, BKV_UNBOUNDED, NULL, 0, &range));
     ANSWERS(BKV_TABLE_NOT_FOUND, bkv_open_table(tx, "t", &table));
     ANSWERS(BKV_OK, bkv_create_table(tx, "t", &table));
     CHECK(has(table, "a", NULL));
@@ -427,6 +456,10 @@ static void test_range_calls(void) {
     ANSWERS(BKV_INVALID_ARGUMENT, bkv_range(table, 3, NULL, 0, BKV_UNBOUNDED, NULL, 0, &range));
     ANSWERS(BKV_INVALID_ARGUMENT, bkv_range(table, BKV_UNBOUNDED, NULL, 0, -1, NULL, 0, &range));
     CHECK(range.number == 0);
+    /* Nobody looks at the key where there is no bound. */
+    ANSWERS(BKV_OK, bkv_range(table, BKV_UNBOUNDED, BYTES("z"), BKV_UNBOUNDED, BYTES("0"), &range));
+    ANSWERS(BKV_OK, bkv_next(range, key, sizeof key, &key_len, value, sizeof value, &value_len));
+    CHECK(key_len == 1 && key[0] == 'a');
 
     /* While a buffer is too small, the range stays where it is. */
     ANSWERS(BKV_OK, bkv_range(table, BKV_EXCLUDED, BYTES("a"), BKV_UNBOUNDED, NULL, 0, &range));
@@ -455,14 +488,84 @@ static void test_range_calls(void) {
     ANSWERS(BKV_OK, put(table, "0", "behind"));
     ANSWERS(BKV_OK, put(table, "b", "ahead"));
     int visited = 0;
-    while (bkv_next(other, key, sizeof key, &key_len, value, sizeof value, &value_len) == BKV_OK) {
+    int32_t status;
+    while ((status = bkv_next(other, key, sizeof key, &key_len, value, sizeof value, &value_len)) == BKV_OK) {
         CHECK(key[0] == (visited++ ? 'k' : 'b'));
         ANSWERS(BKV_OK, bkv_remove(table, key, key_len));
     }
+    ANSWERS(BKV_NOT_FOUND, status);
     CHECK(visited == 2 && has(table, "0", "behind") && has(table, "a", "1") && has(table, "key", NULL));
     ANSWERS(BKV_OK, put(table, "z", "late"));
     ANSWERS(BKV_OK, bkv_next(other, key, sizeof key, &key_len, value, sizeof value, &value_len));
     CHECK(key_len == 1 && key[0] == 'z');
+    ANSWERS(BKV_OK, bkv_rollback(tx));
+    ANSWERS(BKV_OK, bkv_close(db));
+}
+
+/* So many entries that it takes several levels of pages to find one. Entry i has the key 2 * i. */
+enum { LARGE = 30000 };
+
+static void large_key(uint32_t number, uint8_t key[4]) {
+    for (int i = 0; i < 4; i++) key[i] = (uint8_t)(number >> (24 - 8 * i));
+}
+
+static void test_large_table(void) {
+    uint64_t random = 2463534242u;
+    bkv_Db db = begin_with("large.bkv");
+    bkv_Tx tx;
+    bkv_Table table;
+    bkv_Range range;
+    uint8_t key[4], other[4], value[100] = {0};
+    uint64_t key_len, value_len;
+    ANSWERS(BKV_OK, bkv_begin_write(db, true, &tx));
+    ANSWERS(BKV_OK, bkv_create_table(tx, "large", &table));
+    for (uint32_t i = 0; i < LARGE; i++) {
+        large_key(i * 7919 % LARGE * 2, key);
+        ANSWERS(BKV_OK, bkv_insert(table, key, 4, value, sizeof value));
+    }
+    for (int kind = 0; kind < 2; kind++) {
+        for (int n = 0; n < 300; n++) {
+            uint32_t a = (uint32_t)(next_random(&random) % (2 * LARGE)), b = (uint32_t)(next_random(&random) % (2 * LARGE));
+            bool whole = n == 0;
+            large_key(a, key);
+            large_key(b, other);
+            ANSWERS(BKV_OK, bkv_range(table, whole ? BKV_UNBOUNDED : BKV_INCLUDED, key, 4, whole ? BKV_UNBOUNDED : BKV_EXCLUDED, other, 4, &range));
+            uint32_t first = whole ? 0 : (a + 1) / 2, end = whole ? LARGE : (b + 1) / 2;
+            /* All of it once, and otherwise a while from both ends. */
+            for (int step = 0; whole || step < 40; step++) {
+                bool back = next_random(&random) % 2;
+                int32_t status = back ? bkv_next_back(range, other, 4, &key_len, value, sizeof value, &value_len)
+                                      : bkv_next(range, other, 4, &key_len, value, sizeof value, &value_len);
+                if (first >= end) {
+                    ANSWERS(BKV_NOT_FOUND, status);
+                    break;
+                }
+                ANSWERS(BKV_OK, status);
+                large_key(2 * (back ? --end : first++), key);
+                CHECK(memcmp(key, other, 4) == 0 && value_len == sizeof value);
+            }
+        }
+        /* The second time in a read transaction. */
+        ANSWERS(BKV_OK, kind == 0 ? bkv_commit(tx, BKV_IMMEDIATE) : bkv_rollback(tx));
+        if (kind == 0) ANSWERS(BKV_OK, bkv_begin_read(db, &tx));
+        if (kind == 0) ANSWERS(BKV_OK, bkv_open_table(tx, "large", &table));
+    }
+    ANSWERS(BKV_OK, bkv_close(db));
+}
+
+/* If each of them took as long as there are others, this would take minutes. */
+static void test_many_ranges(void) {
+    enum { MANY = 200000 };
+    bkv_Db db = begin_with("manyranges.bkv");
+    bkv_Tx tx;
+    bkv_Table table;
+    bkv_Range *all = calloc(MANY, sizeof *all);
+    CHECK(all != NULL);
+    ANSWERS(BKV_OK, bkv_begin_read(db, &tx));
+    ANSWERS(BKV_OK, bkv_open_table(tx, "t", &table));
+    for (size_t i = 0; i < MANY; i++) ANSWERS(BKV_OK, bkv_prefix(table, BYTES("a"), &all[i]));
+    for (size_t i = 0; i < MANY; i++) ANSWERS(BKV_OK, bkv_close_range(all[i]));
+    free(all);
     ANSWERS(BKV_OK, bkv_rollback(tx));
     ANSWERS(BKV_OK, bkv_close(db));
 }
@@ -655,6 +758,9 @@ static void test_many(void) {
     ANSWERS(BKV_OK, bkv_rollback(all[n]));
     while (n > 0) ANSWERS(BKV_OK, bkv_rollback(all[--n]));
     free(all);
+    /* Those that have ended do not count. */
+    ANSWERS(BKV_OK, bkv_open("many2.bkv", USUAL, &other));
+    ANSWERS(BKV_OK, bkv_close(other));
     CHECK(stored(db, "t", "a", "1"));
     ANSWERS(BKV_OK, bkv_close(db));
 }
@@ -693,6 +799,11 @@ static void test_traps(void) {
     ANSWERS(BKV_OK, bkv_prefix(table, NULL, 0, &range));
     TRAPS(bkv_next(range, buffer, 8, &len, buffer + 7, 8, &len));
     TRAPS(bkv_prefix(table, NULL, 1, &range));
+    bkv_Options odd;
+    memset(&odd, 2, sizeof odd);
+    TRAPS(bkv_open("traps2.bkv", odd, &db));
+    /* The next call, whatever it is, takes the reason away. */
+    CHECK(bkv_version()[0] != 0 && bkv_last_trap_code() == 0 && bkv_last_trap_msg()[0] == 0);
 
     /* All of them broke off before they began, so everything goes on. */
     CHECK(has(table, "a", "1"));
@@ -769,6 +880,13 @@ static void test_failing_disk(void) {
     disk_full = true;
     ANSWERS(BKV_DISK_FULL, put(table, "a", "4"));
     disk_full = false;
+    uint8_t buffer[8];
+    uint64_t len;
+    bkv_Range range;
+    ANSWERS(BKV_DISK_FULL, bkv_get(table, BYTES("a"), buffer, sizeof buffer, &len));
+    ANSWERS(BKV_DISK_FULL, put(table, "b", "4"));
+    ANSWERS(BKV_DISK_FULL, bkv_prefix(table, NULL, 0, &range));
+    ANSWERS(BKV_DISK_FULL, bkv_create_table(tx, "u", &table));
     ANSWERS(BKV_DISK_FULL, bkv_commit(tx, BKV_IMMEDIATE));
     ANSWERS(BKV_INVALID_HANDLE, bkv_rollback(tx));
     CHECK(stored(db, "t", "a", "3"));
@@ -776,42 +894,56 @@ static void test_failing_disk(void) {
     ANSWERS(BKV_OK, bkv_close(db));
 }
 
-/* Sanitizers need more memory than a program may have here. */
-#ifndef SANITIZED
-/* A call that breaks off half way keeps what it was using. This happens in a program of its own. */
-static void run_out_of_memory(void) {
+#ifdef CAN_RUN_OUT
+/* The calls that can lose something if they break off. */
+enum { INSERT, COMMIT, ROLLBACK, CALLS };
+
+/* Lets one of them run out of memory after some allocations. Answers whether it takes that many. */
+static bool run_out_of_memory(int call, long allocations) {
     bkv_Db db = begin_with("memory.bkv");
-    bkv_Tx tx, other;
+    bkv_Tx tx = change(db, "2"), other;
     bkv_Table table;
-    ANSWERS(BKV_OK, bkv_begin_write(db, true, &tx));
+    static const uint8_t value[20000];
     ANSWERS(BKV_OK, bkv_open_table(tx, "t", &table));
-    size_t size = (size_t)1 << 30;
-    const uint8_t *value = mmap(NULL, size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    struct rlimit room = {size + size / 2, size + size / 2};
-    CHECK(value != MAP_FAILED && setrlimit(RLIMIT_AS, &room) == 0);
-    int32_t status = bkv_insert(table, BYTES("b"), value, size);
+    for (uint32_t i = 0; i < 2000; i++) ANSWERS(BKV_OK, bkv_insert(table, (uint8_t *)&i, sizeof i, value, 100));
+    good_allocations = allocations;
+    int32_t status = call == INSERT ? bkv_insert(table, BYTES("long"), value, sizeof value)
+                   : call == COMMIT ? bkv_commit(tx, BKV_IMMEDIATE) : bkv_rollback(tx);
+    good_allocations = -1;
+    if (!was_refused) return false;
+    /* The engine can do without some of them. */
+    if (status == BKV_OK) return true;
     CHECK(status == BKV_TRAPPED && bkv_last_trap_code() != 0);
-    ANSWERS(BKV_BUSY, put(table, "a", "2"));
+    /* The transaction counts as in use from now on, and nobody in this thread waits for it. */
+    ANSWERS(BKV_BUSY, put(table, "a", "3"));
     ANSWERS(BKV_BUSY, bkv_commit(tx, BKV_IMMEDIATE));
     ANSWERS(BKV_BUSY, bkv_rollback(tx));
+    ANSWERS(BKV_WRITER_ACTIVE, bkv_begin_write(db, true, &other));
     ANSWERS(BKV_WRITER_ACTIVE, bkv_begin_write(db, false, &other));
+    ANSWERS(BKV_WRITER_ACTIVE, bkv_sync(db));
     ANSWERS(BKV_WRITER_ACTIVE, bkv_close(db));
-    CHECK(stored(db, "t", "a", "1"));
+    return true;
 }
 
+/* Each time in a program of its own, whose end is that of a crash for the file. */
 static void test_out_of_memory(void) {
-    bkv_Db db;
-    int status;
-    pid_t child = fork();
-    CHECK(child >= 0);
-    if (child == 0) {
-        run_out_of_memory();
-        _exit(0);
+    for (int call = 0; call < CALLS; call++) {
+        long allocations = 0;
+        for (bool refused = true; refused; allocations++) {
+            int status;
+            pid_t child = fork();
+            CHECK(child >= 0);
+            if (child == 0) _exit(run_out_of_memory(call, allocations) ? 0 : 3);
+            CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && (WEXITSTATUS(status) == 0 || WEXITSTATUS(status) == 3));
+            refused = WEXITSTATUS(status) == 0;
+            bkv_Db db;
+            ANSWERS(BKV_OK, bkv_open("memory.bkv", USUAL, &db));
+            CHECK(stored(db, "t", "a", "1") || (call == COMMIT && stored(db, "t", "a", "2")));
+            ANSWERS(BKV_OK, bkv_close(db));
+        }
+        /* Every call was refused memory at least once, and then it was not any more. */
+        CHECK(allocations > 1);
     }
-    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    ANSWERS(BKV_OK, bkv_open("memory.bkv", USUAL, &db));
-    CHECK(stored(db, "t", "a", "1") && stored(db, "t", "b", NULL));
-    ANSWERS(BKV_OK, bkv_close(db));
 }
 #endif
 #endif
@@ -853,10 +985,12 @@ static void *add_up(void *argument) {
         ANSWERS(BKV_OK, bkv_begin_read(db, &tx));
         ANSWERS(BKV_OK, bkv_open_table(tx, "bank", &table));
         ANSWERS(BKV_OK, bkv_prefix(table, NULL, 0, &range));
-        while (bkv_next(range, (uint8_t *)&account, sizeof account, &key_len, (uint8_t *)&amount, sizeof amount, &value_len) == BKV_OK) {
+        int32_t status;
+        while ((status = bkv_next(range, (uint8_t *)&account, sizeof account, &key_len, (uint8_t *)&amount, sizeof amount, &value_len)) == BKV_OK) {
             sum += amount;
             found++;
         }
+        ANSWERS(BKV_NOT_FOUND, status);
         CHECK(found == ACCOUNTS && sum == ACCOUNTS * EACH);
         ANSWERS(BKV_OK, bkv_rollback(tx));
     } while (!done);
@@ -937,9 +1071,37 @@ static void test_shared_transaction(void) {
     unsigned found = 0;
     ANSWERS(BKV_OK, bkv_prefix(table, NULL, 0, &range));
     static uint8_t value[100000];
-    while (bkv_next(range, key, sizeof key, &key_len, value, sizeof value, &value_len) == BKV_OK) found++;
+    int32_t status;
+    while ((status = bkv_next(range, key, sizeof key, &key_len, value, sizeof value, &value_len)) == BKV_OK) found++;
+    ANSWERS(BKV_NOT_FOUND, status);
     CHECK(found == inserted);
     ANSWERS(BKV_OK, bkv_commit(tx, BKV_IMMEDIATE));
+    ANSWERS(BKV_OK, bkv_close(db));
+}
+
+/* Uses only its own transactions, and ends each of them twice, as programs do that want to be sure. That must
+   not get in the way of other threads, which have the same places for theirs. */
+static void *end_twice(void *argument) {
+    bkv_Db db = *(bkv_Db *)argument;
+    for (int i = 0; i < 20000; i++) {
+        bkv_Tx tx;
+        bkv_Table table;
+        bool write = i % 16 == 0;
+        ANSWERS(BKV_OK, write ? bkv_begin_write(db, true, &tx) : bkv_begin_read(db, &tx));
+        ANSWERS(BKV_OK, bkv_open_table(tx, "t", &table));
+        CHECK(has(table, "a", "1"));
+        if (write) ANSWERS(BKV_OK, put(table, "b", "2"));
+        ANSWERS(BKV_OK, write ? bkv_commit(tx, BKV_DEFERRED) : bkv_rollback(tx));
+        for (int again = 0; again < 2; again++) ANSWERS(BKV_INVALID_HANDLE, bkv_rollback(tx));
+    }
+    return NULL;
+}
+
+static void test_ending_twice(void) {
+    bkv_Db db = begin_with("twice.bkv");
+    pthread_t threads[THREADS];
+    for (int i = 0; i < THREADS; i++) threads[i] = start(end_twice, &db);
+    for (int i = 0; i < THREADS; i++) finish(threads[i]);
     ANSWERS(BKV_OK, bkv_close(db));
 }
 
@@ -968,17 +1130,29 @@ static void *sync_it(void *argument) {
     return NULL;
 }
 
+static bkv_Tx handed_over;
+
+static void *begin_it(void *argument) {
+    ANSWERS(BKV_OK, bkv_begin_write(*(bkv_Db *)argument, true, &handed_over));
+    return NULL;
+}
+
 static void test_handing_over(void) {
     bkv_Db db = begin_with("over.bkv");
-    bkv_Tx tx;
+    bkv_Tx tx, other;
     bkv_Table table;
 
     /* A transaction can end in another thread, and then the first one can begin the next. */
     ANSWERS(BKV_OK, bkv_begin_write(db, true, &tx));
     finish(start(commit_it, &tx));
-    ANSWERS(BKV_OK, bkv_begin_write(db, true, &tx));
 
+    /* Whoever uses a transaction is the one who must not wait for it, and not who began it. The system may
+       give the thread that waits below the identity of the one that began it here and is gone. */
+    finish(start(begin_it, &db));
+    tx = handed_over;
     ANSWERS(BKV_OK, bkv_open_table(tx, "t", &table));
+    ANSWERS(BKV_WRITER_ACTIVE, bkv_begin_write(db, true, &other));
+    ANSWERS(BKV_WRITER_ACTIVE, bkv_sync(db));
     ANSWERS(BKV_OK, put(table, "a", "2"));
     pthread_t waiting = start(wait_for_writer, &db);
     usleep(50000);
@@ -1159,6 +1333,8 @@ int main(int count, char **arguments) {
     test_entries();
     test_ranges();
     test_range_calls();
+    test_large_table();
+    test_many_ranges();
     test_transactions();
     test_handles();
     test_closing();
@@ -1166,12 +1342,13 @@ int main(int count, char **arguments) {
     test_traps();
 #ifdef CAN_FAIL
     test_failing_disk();
-#ifndef SANITIZED
+#ifdef CAN_RUN_OUT
     test_out_of_memory();
 #endif
 #endif
     test_bank();
     test_shared_transaction();
+    test_ending_twice();
     test_handing_over();
     test_closing_under_load();
     test_storm();

@@ -151,10 +151,28 @@ MUTANTS = {
         "",
         "evening out nodes",
     ),
+    "a half changed transaction used on": (
+        "src/database/write_tx.blood",
+        "{ if tx.broken is .Some(e) { fail e } }",
+        "{ if tx.broken is .Some(e) && tx.id == 0 { fail e } }",
+        "fails half way",
+    ),
     "handles of ended transactions accepted": (
         "bindings/c/handles.blood",
-        ".Some(o) if o.number == tx.number => (lease, o)",
-        ".Some(o) => (lease, o)",
+        ".Open { tx: o } if o.number == tx.number => {",
+        ".Open { tx: o } => {",
+        C_TESTS,
+    ),
+    "ended handles taken for ones in use": (
+        "bindings/c/handles.blood",
+        "another is .InUse { number } && number == tx.number",
+        "another is .InUse { .. }",
+        C_TESTS,
+    ),
+    "transactions in use taken for ended ones": (
+        "bindings/c/handles.blood",
+        "std.hot.box_restore(move lease, .InUse { number: tx.number })",
+        "std.hot.box_restore(move lease, .Empty)",
         C_TESTS,
     ),
     "a database closed under its write transaction": (
@@ -171,14 +189,14 @@ MUTANTS = {
     ),
     "calls with one database refusing each other": (
         "bindings/c/handles.blood",
-        ".Busy => if n >= EAGER_TRIES { std.sys.Clock.sleep(std.time.nanos(50_000)) }",
-        ".Busy => { let _ = n; fail Refused { status: BUSY } }",
+        ".Busy => if tries < EAGER_TRIES { tries += 1 } else { std.sys.Clock.sleep(std.time.nanos(50_000)) }",
+        ".Busy => { let _ = tries; fail Refused { status: BUSY } }",
         C_TESTS,
     ),
     "places of transactions used only once": (
-        "bindings/c/transaction.blood",
-        "    o.seats.with_mutex { mut s => s.free.push(tx.seat) }\n",
-        "",
+        "bindings/c/handles.blood",
+        "let room = s.free.len() < SPARE_SEATS",
+        "let room = s.free.len() > SPARE_SEATS",
         C_TESTS,
     ),
     "values cut to the size of a buffer": (

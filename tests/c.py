@@ -2,7 +2,7 @@
 
 Usage: python3 tests/c.py [--asan | --tsan]
 
-The program is bindings/c/test.c, and has to use everything the header declares. It runs with the static
+The program is bindings/c/test.c, and has to call every function of the header. It runs with the static
 and with the shared library. With a sanitizer it runs with the shared one only: in the static one, Blood
 0.0.30 registers constants twice, which the address sanitizer does not survive.
 """
@@ -41,7 +41,7 @@ def version() -> str:
 
 
 def check_header() -> None:
-    """The header has to be good C and C++, and the program has to use all of it."""
+    """The header has to be good C and C++, and the program has to call every function of it."""
     header = BINDING / "bloodykv.h"
     for compiler, language in (("cc", "c99"), ("cc", "c11"), ("c++", "c++11"), ("c++", "c++20")):
         run(compiler, f"-std={language}", *WARNINGS, "-x", "c++" if "+" in language else "c", "-fsyntax-only", "-include", header, os.devnull)
