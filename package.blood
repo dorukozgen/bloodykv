@@ -1,0 +1,10 @@
+/// `bloodykv`: an embedded, transactional, ordered key-value storage engine in one file.
+/// Pure Blood over `std.sys.Fs`: no C, no FFI, no `unsafe`.
+Package {
+    name: "bloodykv"
+    version: "0.1.0"
+    src: "."
+    caps: [.Fs]
+    test_caps: [.Clock, .Env, .Process, .Scheduler, .Stdio]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}
