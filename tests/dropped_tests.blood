@@ -1,6 +1,5 @@
 /// What the system could not write it may drop from its memory, block by block, and show what the disk
-/// has instead. Nobody is told before the next flush. These tests do that to data of deferred commits,
-/// on the host's file system, where a mapping shows it.
+/// has instead. Nobody is told before the next flush. These tests do that to data of deferred commits.
 namespace bloodykv
 
 /// The number of the page that holds the value of `key`, or where it starts if it is a long one. The
@@ -24,6 +23,15 @@ priv fn t_read_back(db: Database, key: [u8], value: [u8]) -> Result<bool, Error>
     try db.read { mut tx => let t = tx.open_table("t")?; tx.get(t, key)? == .Some(value) }
 }
 
+/// Puts other bytes into the file behind the engine's back. Mappings that are kept for reuse go, since
+/// outside Linux they may be copies, which do not show this.
+priv fn t_put_block(db: Database, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    db.inner.with { i =>
+        i.state.with { mut s => while (try s.idle.pop_linear()) is .Ok(p) { pages_close(move p) } }
+        try file_write(i.file, at, bytes)
+    }?
+}
+
 /// Puts a value into a deferred commit, reads it, drops one block of the page it is in, and reads it
 /// again. Then does the same once the commit is durable, when the disk has the block as well.
 priv fn t_drop_block(path: str, page_size: u64, len: u64) needs { std.sys.Fs } fails { Error } {
@@ -37,28 +45,31 @@ priv fn t_drop_block(path: str, page_size: u64, len: u64) needs { std.sys.Fs } f
     let block = t_home_of(db, b"value 1")? * page_size + 2 * 4096
     let before: Vec<u8> = []
     let zeros: Vec<u8> = Vec.filled(4096, 0)
-    let dropped = db.inner.with { i =>
+    let copied = db.inner.with { i =>
         try {
             let map = file_map(i.file)?
             before = map.view_of()[block..block + 4096].to_vec()
             unmap(move map)
-            file_write(i.file, block, zeros)?
         }
     }
-    assert dropped.is_ok() && before != zeros
+    assert copied.is_ok() && before != zeros
+    t_put_block(db, block, zeros)?
     assert t_read_back(db, b"value 1", value) is .Err(.Corrupt { damage: .Checksum, .. })
-    let back = db.inner.with { i => try file_write(i.file, block, before) }
-    assert back.is_ok()
+    t_put_block(db, block, before)?
     db.sync()?
     assert t_read_back(db, b"value 1", value) is .Ok(true)
 }
 
 test "a block that the system dropped before it was written is noticed" {
+    // A long value of several pages, and a large page with several values in it.
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bloodykv")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        // A long value of several pages, and a large page with several values in it.
         t_drop_block(dir.join("long.bkv")?, 4096, 20_000)?
         t_drop_block(dir.join("page.bkv")?, 16384, 3_500)?
+    }
+    provide { std.sys.MemFs } {
+        t_drop_block("/long.bkv", 4096, 20_000)?
+        t_drop_block("/page.bkv", 16384, 3_500)?
     }
 }
