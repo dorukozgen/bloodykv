@@ -20,8 +20,8 @@ pub struct Options {
 pub enum Durability {
     /// The transaction survives a crash or a power loss.
     Immediate
-    /// The transaction is visible to everyone who begins after it, and survives this process, but
-    /// a power loss may take the database back to its last immediate commit. The next immediate
+    /// The transaction is visible to everyone who begins after it, but a crash of the program or
+    /// of the system takes the database back to its last immediate commit. The next immediate
     /// commit, [[Database.sync]] or [[Database.close]] makes it durable.
     Deferred
 }
