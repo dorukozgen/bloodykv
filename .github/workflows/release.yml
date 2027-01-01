@@ -1,0 +1,137 @@
+name: Release
+
+# Publishes a release once CI has passed for a commit on main whose version is in the changelog and has no
+# tag yet. docs/releases.md says how such a commit comes about. For pull requests that touch what goes into a
+# release, it builds and tries everything, and publishes nothing.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/actions/blood/**
+      - tools/archive.py
+      - tests/package.py
+      - examples/quickstart.blood
+      - tools/cli/**
+      - bindings/c/**
+      - docs/c.md
+      - "**/package.blood"
+      - workspace.blood
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    name: Is this a release?
+    # A push can only come from this repository, while anybody can have a pull request from a branch called main.
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.status.outputs.version }}
+      publish: ${{ steps.status.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - id: status
+        run: python3 tools/release.py --status | tee -a "$GITHUB_OUTPUT"
+
+  archives:
+    name: Archive, ${{ matrix.platform }}
+    needs: plan
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.plan.outputs.publish == 'true') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-24.04
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+          - platform: macos-arm64
+            os: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - name: Build and try the archive
+        run: python3 tools/archive.py dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-${{ matrix.platform }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  package:
+    name: Package, in a new project
+    needs: plan
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.plan.outputs.publish == 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - name: Add the package to a new project, and use it
+        env:
+          REPOSITORY: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          COMMIT: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha }}
+        run: python3 tests/package.py "github:$REPOSITORY@$COMMIT"
+
+  publish:
+    name: Publish ${{ needs.plan.outputs.version }}
+    needs: [plan, archives, package]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    # Reviewers can be required for this environment in the settings of the repository.
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: archive-*
+          path: dist
+          merge-multiple: true
+      - name: Write the checksums
+        working-directory: dist
+        run: sha256sum -- *.tar.gz | tee SHA256SUMS
+      - name: Attest where the archives come from
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          COMMIT: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          python3 tools/release.py --notes > notes.md
+          # Before 1.0 nothing is meant for production, so nothing is marked as the latest release.
+          case "$VERSION" in 0.*) kind=--prerelease ;; *) kind=--latest ;; esac
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$COMMIT" "$kind" \
+            --title "BloodyKV $VERSION" --notes-file notes.md dist/*.tar.gz dist/SHA256SUMS

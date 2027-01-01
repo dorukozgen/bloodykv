@@ -98,6 +98,7 @@ python3 tests/mutants.py
 python3 tests/format.py
 python3 tests/kill.py
 python3 tests/c.py
+python3 tests/golden.py
 python3 tools/api.py                 # after changing something public
 python3 tools/header.py              # after changing the C interface
 ```
@@ -108,6 +109,7 @@ python3 tools/header.py              # after changing the C interface
 - [docs/decisions.md](docs/decisions.md): what was decided, and instead of what
 - [docs/testing.md](docs/testing.md): how it is tested, and what is not covered
 - [docs/blood.md](docs/blood.md): what the language offers and where it limits us
+- [docs/releases.md](docs/releases.md): what versions promise, and how releases are made
 
 ## License
 
