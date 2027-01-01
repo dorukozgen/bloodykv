@@ -1,0 +1,9 @@
+/// `bloodykv_writer`: a program that commits until it is killed.
+Package {
+    name: "bloodykv_writer"
+    version: "0.1.0"
+    src: "."
+    entry: "bloodykv_writer.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [Dep { name: "bloodykv", caps: [.Fs] }]
+}

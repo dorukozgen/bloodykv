@@ -1,6 +1,6 @@
 /// Every package in this repository. The engine is the package at the root; tools, examples and
 /// benchmarks are members of their own, so depending on the engine never pulls them in.
 Workspace {
-    members: [".", "benchmarks/bloodykv", "examples", "tools/cli", "tools/samples"]
+    members: [".", "benchmarks/bloodykv", "examples", "tools/cli", "tools/samples", "tools/writer"]
     toolchain: "0.0.30"
 }

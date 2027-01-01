@@ -41,6 +41,8 @@ jobs:
             run: python3 tests/mutants.py
           - name: Another reader of the file format agrees
             run: python3 tests/format.py
+          - name: Programs are killed while they write
+            run: python3 tests/kill.py
           - name: Tests, address sanitizer
             run: blood test --asan
           - name: Tests, undefined behavior sanitizer
@@ -49,10 +51,10 @@ jobs:
             run: blood test --tsan -k "threads" -k "reader"
           - name: Tests, Linux on arm64
             os: ubuntu-24.04-arm
-            run: blood test && python3 tests/format.py
+            run: blood test && python3 tests/format.py && python3 tests/kill.py
           - name: Tests, macOS on arm64
             os: macos-15
-            run: blood test && python3 tests/format.py
+            run: blood test && python3 tests/format.py && python3 tests/kill.py
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
