@@ -1031,6 +1031,100 @@ static void test_closing_under_load(void) {
     }
 }
 
+/* A storm of calls in any order, with handles that may be good or not. Whatever happens, the answers have to
+   make sense. Once everything has ended the files have to be free again, and no memory may be left, which the
+   address sanitizer sees to. */
+enum { FILES = 3, SLOTS = 12 };
+
+static _Atomic uint64_t storm_dbs[FILES];
+static bkv_Tx slots[SLOTS];
+static pthread_mutex_t slots_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* The transaction in a slot, which `next` replaces unless it is NULL. */
+static bkv_Tx in_slot(size_t slot, const bkv_Tx *next) {
+    CHECK(pthread_mutex_lock(&slots_lock) == 0);
+    bkv_Tx tx = slots[slot];
+    if (next) slots[slot] = *next;
+    CHECK(pthread_mutex_unlock(&slots_lock) == 0);
+    return tx;
+}
+
+/* Ends a transaction that another thread may be using, or may have ended. */
+static void end_at_last(bkv_Tx tx) {
+    int32_t status;
+    do status = bkv_rollback(tx);
+    while (status == BKV_BUSY);
+    CHECK(status == BKV_OK || status == BKV_INVALID_HANDLE);
+}
+
+static void storm_path(char path[16], size_t file) { snprintf(path, 16, "storm%zu.bkv", file); }
+
+static void *storm(void *argument) {
+    (void)argument;
+    uint64_t random = 6364136223846793005u + transfers++;
+    for (int i = 0; i < 250000; i++) {
+        uint8_t key[8] = {(uint8_t)(next_random(&random) % 50)}, value[64] = {0};
+        uint64_t key_len, value_len;
+        size_t file = next_random(&random) % FILES, slot = next_random(&random) % SLOTS, room = next_random(&random) % 65;
+        bkv_Db db = {storm_dbs[file]};
+        bkv_Tx tx = in_slot(slot, NULL), next;
+        bkv_Table table = {tx, next_random(&random) % 3};
+        bkv_Range range = {tx, next_random(&random) % 4 + 1};
+        int32_t status = BKV_OK;
+        switch (next_random(&random) % 16) {
+        case 0: {
+            char path[16];
+            storm_path(path, file);
+            status = bkv_open(path, USUAL, &db);
+            if (status == BKV_OK) storm_dbs[file] = db.id;
+            break;
+        }
+        case 1:
+            /* Seldom, because opening and closing go to the disk. */
+            if (room == 0) status = bkv_close(db);
+            break;
+        case 2: case 3: case 4:
+            status = room % 3 ? bkv_begin_read(db, &next) : bkv_begin_write(db, false, &next);
+            if (status != BKV_OK) break;
+            end_at_last(in_slot(slot, &next));
+            status = bkv_open_table(next, "t", &table);
+            if (status == BKV_TABLE_NOT_FOUND) status = bkv_create_table(next, "t", &table);
+            break;
+        case 5: status = bkv_commit(tx, BKV_DEFERRED); break;
+        case 6: status = bkv_rollback(tx); break;
+        case 7: status = bkv_open_table(tx, "t", &table); break;
+        case 8: case 9: status = bkv_insert(table, key, room % 8 + 1, value, room); break;
+        case 10: status = bkv_remove(table, key, room % 8 + 1); break;
+        case 11: status = bkv_get(table, key, room % 8 + 1, value, room, &value_len); break;
+        case 12: status = bkv_prefix(table, key, room % 2, &range); break;
+        case 13: status = bkv_next(range, key, sizeof key, &key_len, value, room, &value_len); break;
+        case 14: status = bkv_next_back(range, key, sizeof key, &key_len, value, room, &value_len); break;
+        case 15: status = room ? bkv_close_range(range) : bkv_drop_table(tx, "t"); break;
+        }
+        bool sensible = status == BKV_OK || status == BKV_NOT_FOUND || status == BKV_BUFFER_TOO_SMALL
+            || status == BKV_INVALID_HANDLE || status == BKV_BUSY || status == BKV_READ_ONLY || status == BKV_WRITER_ACTIVE
+            || status == BKV_LOCKED || status == BKV_TABLE_NOT_FOUND || status == BKV_TABLE_EXISTS;
+        if (!sensible) ANSWERS(BKV_OK, status);
+    }
+    return NULL;
+}
+
+static void test_storm(void) {
+    pthread_t threads[THREADS];
+    for (int i = 0; i < THREADS; i++) threads[i] = start(storm, NULL);
+    for (int i = 0; i < THREADS; i++) finish(threads[i]);
+    for (size_t i = 0; i < SLOTS; i++) end_at_last(slots[i]);
+    for (size_t i = 0; i < FILES; i++) {
+        bkv_Db db = {storm_dbs[i]};
+        char path[16];
+        storm_path(path, i);
+        int32_t status = bkv_close(db);
+        CHECK(status == BKV_OK || status == BKV_INVALID_HANDLE);
+        ANSWERS(BKV_OK, bkv_open(path, USUAL, &db));
+        ANSWERS(BKV_OK, bkv_close(db));
+    }
+}
+
 static void *work_in_thread(void *argument) {
     (void)argument;
     CHECK(bkv_thread_enter() == 0);
@@ -1079,6 +1173,7 @@ int main(int count, char **arguments) {
     test_shared_transaction();
     test_handing_over();
     test_closing_under_load();
+    test_storm();
     test_small_stack();
     printf("ok: %lu checks\n", (unsigned long)checks);
     return 0;

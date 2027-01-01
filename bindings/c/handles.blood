@@ -92,11 +92,11 @@ priv fn db_enter(db: Db) -> Shared<OpenDb> needs { std.sys.Clock } fails { Refus
 
 /// Gives back a share. The last one is always that of the handle, unless the database never got a handle:
 /// then nothing was done with it, and nothing can be lost.
-priv fn db_leave(move d: Shared<OpenDb>) needs { std.sys.Fs } {
+priv fn db_leave(move d: Shared<OpenDb>) needs { std.sys.Clock, std.sys.Fs } {
     d.release_with { move last => let _ = try db_end(move last) }
 }
 
-priv fn db_end(move d: OpenDb) needs { std.sys.Fs } fails { bloodykv.Error } {
+priv fn db_end(move d: OpenDb) needs { std.sys.Clock, std.sys.Fs } fails { bloodykv.Error } {
     let OpenDb { db, seats, .. } = move d
     seats_leave(move seats)
     bloodykv.Database.close(move db)?
@@ -107,15 +107,22 @@ priv fn db_check_wait(d: Shared<OpenDb>) fails { Refused } {
     if d.with({ d => d.writer.load(.Relaxed) }) == std.perf.thread_id() { fail Refused { status: WRITER_ACTIVE } }
 }
 
-/// Gives back a share of the places. Once there is none left, no transaction is in any of them.
-priv fn seats_leave(move seats: Shared<std.sync.Mutex<Seats>>) needs { std.sys.Fs } {
+/// Gives back a share of the places. Once there is none left, no transaction is in any of them, and they go.
+priv fn seats_leave(move seats: Shared<std.sync.Mutex<Seats>>) needs { std.sys.Clock, std.sys.Fs } {
     seats.release_mutex_with { move s =>
-        for id in s.free { if move std.hot.try_box_into_inner<Option<OpenTx>>(id) is .Some(seat) { seat_clear(move seat) } }
+        for id in s.free {
+            // A call with the handle of an ended transaction may be looking into it just now.
+            if (try take_soon(id, SEAT_KEY)) is .Ok(taken) {
+                let (lease, seat) = move taken
+                std.hot.box_retire(move lease)
+                seat_clear(move seat)
+            }
+        }
     }
 }
 
 /// Ends the transaction in a place, if there is one.
-priv fn seat_clear(move seat: Option<OpenTx>) needs { std.sys.Fs } {
+priv fn seat_clear(move seat: Option<OpenTx>) needs { std.sys.Clock, std.sys.Fs } {
     if move seat is .Some(o) { let _ = tx_end(move o, .None) }
 }
 

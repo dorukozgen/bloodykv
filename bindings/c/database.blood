@@ -26,12 +26,12 @@ priv fn options_of(o: Options) -> bloodykv.Options {
 @export("bkv_open")
 pub fn open(path: std.ffi.CStr, move options: Options, mut db: Db) -> i32 {
     db = Db { id: 0 }
-    provide { std.sys.SystemFs } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
         try { db = db_open(path, options)?; OK } catch { Refused { status } => status, e => status_of(e) }
     }
 }
 
-priv fn db_open(path: std.ffi.CStr, options: Options) -> Db needs { std.sys.Fs } fails { Refused, bloodykv.Error } {
+priv fn db_open(path: std.ffi.CStr, options: Options) -> Db needs { std.sys.Clock, std.sys.Fs } fails { Refused, bloodykv.Error } {
     let name = try { path.to_str()? } catch { _ => fail Refused { status: INVALID_ARGUMENT } }
     let db = bloodykv.Database.open_with(name, options_of(options))?
     let opened = OpenDb { db, writer: Atomic.new(0), seats: Shared.new_mutex(Seats { free: [], newest: 0 }) }

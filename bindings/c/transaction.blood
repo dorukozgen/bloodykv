@@ -66,7 +66,7 @@ priv fn tx_seat(move o: OpenTx) -> Tx needs { std.sys.Clock, std.sys.Fs } fails 
         (s.free.pop() ?? 0, s.newest)
     }
     o.number = number
-    // A call with the handle of an earlier transaction may be looking into the place, but only for a moment.
+    // A call with the handle of an ended transaction may be looking into it just now.
     if free != 0 && (try take_soon(free, SEAT_KEY)) is .Ok(taken) {
         let (lease, seat) = move taken
         seat_clear(move seat)
@@ -89,7 +89,7 @@ priv fn tx_unseat(tx: Tx, move lease: std.hot.BoxLease<Option<OpenTx>>, o: OpenT
 }
 
 /// Ends a transaction: commits it as `how` says, or gives it up, which always works.
-priv fn tx_end(move o: OpenTx, how: Option<bloodykv.Durability>) -> Result<u64, bloodykv.Error> needs { std.sys.Fs } {
+priv fn tx_end(move o: OpenTx, how: Option<bloodykv.Durability>) -> Result<u64, bloodykv.Error> needs { std.sys.Clock, std.sys.Fs } {
     let OpenTx { seats, read, write, home, .. } = move o
     seats_leave(move seats)
     read.drain_with { move tx => tx.close() }
@@ -111,12 +111,12 @@ priv fn tx_end(move o: OpenTx, how: Option<bloodykv.Durability>) -> Result<u64, 
 /// `BKV_INVALID_ARGUMENT` or `BKV_BUSY`.
 @export("bkv_commit")
 pub fn commit(move tx: Tx, durability: i32) -> i32 {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
         try { tx_commit(tx, durability)?; OK } catch { Refused { status } => status, e => status_of(e) }
     }
 }
 
-priv fn tx_commit(tx: Tx, durability: i32) needs { std.sys.Fs } fails { Refused, bloodykv.Error } {
+priv fn tx_commit(tx: Tx, durability: i32) needs { std.sys.Clock, std.sys.Fs } fails { Refused, bloodykv.Error } {
     let how: bloodykv.Durability = match durability {
         IMMEDIATE => .Immediate
         SINGLE_FLUSH => .SingleFlush
@@ -135,7 +135,7 @@ priv fn tx_commit(tx: Tx, durability: i32) needs { std.sys.Fs } fails { Refused,
 /// Ends a transaction without storing anything. This is also how a read transaction ends.
 @export("bkv_rollback")
 pub fn rollback(move tx: Tx) -> i32 {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
         try {
             let (lease, o) = tx_take(tx)?
             tx_unseat(tx, move lease, o)

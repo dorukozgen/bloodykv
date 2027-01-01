@@ -82,7 +82,9 @@ program also does everything wrong that a program in C can: it uses handles that
 another kind, closes databases that are in use, passes NULL and buffers that are too small or overlap, and uses
 one transaction on several threads. It opens as many transactions as there can be. On Linux it also lets the disk
 be full, lets flushes fail, and runs out of memory. Every time the answer has to be the right one, and what was
-open before has to go on working. The example in [c.md](c.md) is compiled, and has to print what it says there.
+open before has to go on working. At the end comes a storm: a million calls on four threads, in any order and with
+handles that may be good or not, after which every file has to be free again. The example in [c.md](c.md) is
+compiled, and has to print what it says there.
 
 **Platforms and sanitizers.** CI runs the test suite, the reader in Python, the killed programs and the C
 program on Linux on x86-64 and arm64 and on macOS on arm64. On Linux on x86-64 it also tries more histories and
