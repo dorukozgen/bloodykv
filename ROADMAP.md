@@ -6,7 +6,7 @@ lose or damage data stops everything else.
 | Phase | State |
 |---|---|
 | [0. Research and feasibility](#phase-0-research-and-feasibility) | done |
-| [1. Storage foundation](#phase-1-storage-foundation) | planned |
+| [1. Storage foundation](#phase-1-storage-foundation) | done |
 | [2. B+Tree](#phase-2-btree) | planned |
 | [3. Transactions and durability](#phase-3-transactions-and-durability) | planned |
 | [4. Snapshots and concurrency](#phase-4-snapshots-and-concurrency) | planned |
@@ -23,9 +23,9 @@ lose or damage data stops everything else.
 
 ## Phase 1: storage foundation
 
-- [ ] The format is specified down to the byte: [FORMAT.md](FORMAT.md).
-- [ ] No corrupted byte in a page, a meta slot or the free-space log goes unnoticed or causes a trap.
-- [ ] The allocator never hands out a page twice, never frees one twice, and its log replays to the
+- [x] The format is specified down to the byte: [FORMAT.md](FORMAT.md).
+- [x] No corrupted byte in a page, a meta slot or the free-space log goes unnoticed or causes a trap.
+- [x] The allocator never hands out a page twice, never frees one twice, and its log replays to the
       same state, over random histories.
 
 ## Phase 2: B+Tree
