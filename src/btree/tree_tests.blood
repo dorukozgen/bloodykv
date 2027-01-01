@@ -1,0 +1,186 @@
+namespace bloodykv
+
+priv fn t_pages(image: Vec<u8>, page_size: u64, page_count: u64) -> Pages {
+    Pages {
+        map: std.ReadMap.from_vec(image), seen: Shared.new(seen_new(page_count)),
+        page_size, page_count, verify: .FirstUse, as_of: 0,
+    }
+}
+
+priv fn t_work(page_size: u64) -> Work {
+    let space = space_new()
+    let claims = claims_new(space)
+    Work { txn: 1, base: t_pages([], page_size, FIRST_PAGE), frames: frames_new(page_size), space, claims, path: [] }
+}
+
+priv fn t_work_close(move w: Work) { let Work { base, .. } = move w; pages_close(move base) }
+
+/// Commits `t` into `image` and starts the next transaction on it.
+priv fn t_commit(mut w: Work, mut t: Tree, mut image: Vec<u8>) fails { Error } {
+    let ps = work_page_size(w)
+    let out: Vec<Outgoing> = []
+    t.root = work_place(mut w, t.root, t.longs > 0, mut out)?
+    // Everything in memory was part of the tree, so nothing is left behind.
+    assert w.frames.bytes == 0 && w.frames.idle.len() == w.frames.bufs.len()
+    for o in out {
+        while image.len() < o.number * ps + o.buf.len() { image.push(0) }
+        let _ = std.slice.copy_bytes(mut image.slice_mut(o.number * ps, o.number * ps + o.buf.len()), o.buf)
+    }
+    let plan = space_plan(mut w.space, mut w.claims, w.txn, ps, meta_tail_room(ps))?
+    for (number, page) in plan.pages {
+        while image.len() < (number + 1) * ps { image.push(0) }
+        let _ = std.slice.copy_bytes(mut image.slice_mut(number * ps, (number + 1) * ps), page)
+    }
+    while image.len() < plan.page_count * ps { image.push(0) }
+    space_apply(mut w.space, move plan, w.txn)?
+    w.txn += 1
+    space_reclaim(mut w.space, if w.txn > 2 { w.txn - 2 } else { 0 })?
+    w.claims = claims_new(w.space)
+    let old = std.mem.replace(mut w.base, move t_pages(image, ps, w.space.page_count))
+    pages_close(move old)
+}
+
+/// The tree's pages, the log's and the unreferenced ones must cover the file exactly once.
+priv fn t_audit(w: Work, t: Tree) -> Census fails { Error } {
+    let claimed = pageset_new()
+    let c = tree_census(w, t, mut claimed)?
+    if w.frames.bytes == 0 {
+        for r in w.space.chain { assert pageset_add(mut claimed, Run { start: ref_number(r), len: 1 }) }
+        for run in space_unreferenced(w.space, [], w.space.page_count)? { assert pageset_add(mut claimed, run) }
+        // Mid-transaction: replaced already, but still part of the committed tree.
+        for run in w.claims.retired { assert pageset_add(mut claimed, run) }
+        assert claimed.count + FIRST_PAGE == w.space.page_count
+    }
+    c
+}
+
+priv fn t_find(model: [(Vec<u8>, Vec<u8>)], key: [u8]) -> (u64, bool) {
+    let at = model.partition_point { e => std.bytes.cmp(e.0, key) is .Less }
+    (at, at < model.len() && model[at].0.view_of().eq(key))
+}
+
+priv fn t_same(w: Work, t: Tree, model: [(Vec<u8>, Vec<u8>)]) fails { Error } {
+    assert t.len == model.len()
+    for e in model { assert tree_get(w, t, e.0)? == .Some(e.1.view_of()) }
+    let walk = Walk { at: [] }
+    let key = std.bytes.Bytes.new()
+    walk_edge(mut walk, w, t, false)?
+    for e in model {
+        let .Some((r, i)) = walk_next(mut walk, w)? else { assert false; return }
+        node_key_into(w.node(r)?, i, mut key)
+        assert key.view_of().eq(e.0) && leaf_value(w, w.node(r)?, i)?.eq(e.1)
+    }
+    assert walk_next(mut walk, w)? == .None
+    for back in 0..model.len() {
+        let .Some((r, i)) = walk_prev(mut walk, w)? else { assert false; return }
+        node_key_into(w.node(r)?, i, mut key)
+        assert key.view_of().eq(model[model.len() - 1 - back].0)
+    }
+    assert walk_prev(mut walk, w)? == .None
+}
+
+@derive(Copy, Eq, Show)
+priv enum T_Keys { Short, Prefixed, Long, Wild }
+
+priv fn t_random_key(mut rng: std.rand.Rng, kind: T_Keys) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match kind {
+        .Short => for _ in 0..rng.below(4) { out.push(rng.below(6).to_u8()) }
+        .Prefixed => {
+            out.push_bytes(if rng.below(3) == 0 { "tenant/a/user/" } else { "tenant/b/order/line/" })
+            out.push_bytes("${rng.below(1500)}")
+        }
+        .Long => {
+            let n = rng.below(max_key_len(4096) + 1)
+            for i in 0..n { out.push(if i < 700 { 65 } else { rng.below(3).to_u8() }) }
+            if n < max_key_len(4096) { out.push(rng.below(50).to_u8()) }
+        }
+        .Wild => for _ in 0..1 + rng.below(40) { out.push(rng.below(256).to_u8()) }
+    }
+    out
+}
+
+priv fn t_random_value(mut rng: std.rand.Rng) -> Vec<u8> {
+    let n = match rng.below(12) {
+        0 => 0
+        1 => 900 + rng.below(200)
+        2 => 4000 + rng.below(200)
+        3 => rng.below(20000)
+        _ => rng.below(80)
+    }
+    Vec.filled(n, rng.below(256).to_u8())
+}
+
+priv fn t_fuzz(seed: u64, kind: T_Keys, rounds: u64) fails { Error, std.NotFound } {
+    let rng = std.rand.seeded(seed)
+    let w = t_work(4096)
+    defer t_work_close(move w)
+    let t = tree_empty()
+    let image: Vec<u8> = []
+    let model: Vec<(Vec<u8>, Vec<u8>)> = []
+    for round in 0..rounds {
+        // Phases that mostly add and phases that mostly remove, so the tree grows and collapses.
+        let adding = (round / 6) % 2 == 0
+        for _ in 0u64..60 {
+            let known = model.len() > 0 && rng.below(2) == 0
+            let key = if known { model[rng.below(model.len())].0.clone() } else { t_random_key(mut rng, kind) }
+            let (at, hit) = t_find(model, key)
+            if rng.below(10) < (if adding { 8 } else { 2 }) {
+                let value = t_random_value(mut rng)
+                assert tree_put(mut w, mut t, key, value)? == !hit
+                if hit { model[at].1 = value } else { model.insert(at, (key, value))? }
+            } else {
+                assert tree_remove(mut w, mut t, key)? == hit
+                if hit { let _ = model.remove(at)? }
+            }
+            assert tree_contains(w, t, [7, 7, 7, 7, 7, 7])? == t_find(model, [7, 7, 7, 7, 7, 7]).1
+        }
+        let _ = t_audit(w, t)?
+        if rng.below(3) == 0 { t_commit(mut w, mut t, mut image)?; let _ = t_audit(w, t)? }
+        if round % 5 == 0 { t_same(w, t, model)? }
+    }
+    while model.len() > 0 {
+        let (key, _) = model.remove(rng.below(model.len()))?
+        assert tree_remove(mut w, mut t, key)?
+    }
+    assert t == tree_empty()
+    t_commit(mut w, mut t, mut image)?
+    let _ = t_audit(w, t)?
+}
+
+test "random edits match a sorted model: short keys" (seed: u64) { t_fuzz(seed, .Short, 40)? }
+test "random edits match a sorted model: shared prefixes" (seed: u64) { t_fuzz(seed, .Prefixed, 60)? }
+test "random edits match a sorted model: long keys" (seed: u64) { t_fuzz(seed, .Long, 40)? }
+test "random edits match a sorted model: arbitrary bytes" (seed: u64) { t_fuzz(seed, .Wild, 60)? }
+
+test "keys added in order fill their pages, forwards and backwards" {
+    for backwards in [false, true] {
+        let w = t_work(4096)
+        defer t_work_close(move w)
+        let t = tree_empty()
+        for i in 0u64..20000 {
+            let key: [u8; 8] = [0; 8]
+            std.bytes.store_u64_be_slice(mut key, 0, if backwards { 20000 - i } else { i })
+            assert tree_put(mut w, mut t, key, b"0123456789abcdef")?
+        }
+        let c = t_audit(w, t)?
+        assert c.entries == 20000
+        // Each entry needs a slot, a tag, 16 value bytes and at least one key byte.
+        assert c.used * 100 / ((c.leaves + c.branches) * 4096) > 90
+        assert c.leaves < 20000 * 30 / 4000
+    }
+}
+
+test "a missing key leaves the tree untouched" {
+    let w = t_work(4096)
+    defer t_work_close(move w)
+    let t = tree_empty()
+    let image: Vec<u8> = []
+    for i in 0u64..500 { let _ = tree_put(mut w, mut t, "key $i", "value")? }
+    t_commit(mut w, mut t, mut image)?
+    assert !tree_remove(mut w, mut t, b"key 500")?
+    assert w.frames.bytes == 0 && w.claims.retired.is_empty()
+}
+
+// Cells borrowed from a neighbour grew past the page when the two shared less of their keys.
+test "evening out nodes with different prefixes stays within the page" { t_fuzz(1002, .Long, 40)? }
