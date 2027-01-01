@@ -1,0 +1,112 @@
+/// Everything that can go wrong, as one type. Callers can tell their own mistakes, a damaged
+/// file, a failing disk and an uncertain commit apart without parsing text.
+namespace bloodykv
+
+/// What was wrong with bytes read from the database file.
+@derive(Copy, Eq, Show)
+pub enum Damage {
+    /// Neither meta slot holds a commit that checks out.
+    Meta
+    /// A page's bytes do not match the checksum recorded with the reference to it.
+    Checksum
+    /// A page is not the kind, or not at the level, its parent says it is.
+    Kind
+    /// A reference points outside the file or into the meta slots.
+    Reference
+    /// A page's cells overrun it, overlap its slots or are out of order.
+    Layout
+    /// The free-space log does not replay to a consistent state.
+    Space
+    /// A table holds a different number of entries than its record says.
+    Count
+    /// The file is shorter than its newest commit says.
+    Truncated
+}
+
+/// The file operation an [[Error.Io]] came from.
+@derive(Copy, Eq, Show)
+pub enum IoOp { Open, Lock, Stat, Read, Write, Sync, Map, Resize }
+
+/// Why an operation failed.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The page size is not a power of two within the supported range.
+    InvalidPageSize { found: u64 }
+    /// A key is longer than [[max_key_len]] for this database.
+    KeyTooLarge { len: u64, max: u64 }
+    /// A value is longer than [[MAX_VALUE_LEN]].
+    ValueTooLarge { len: u64, max: u64 }
+    /// A table name is empty or longer than [[MAX_TABLE_NAME]].
+    InvalidTableName
+    /// No table has this name.
+    TableNotFound
+    /// A table with this name already exists.
+    TableExists
+    /// The key already has a value, and the call promised not to replace one.
+    KeyExists
+    /// A table handle was used outside the transaction that opened it.
+    StaleTable
+    /// A savepoint was used outside its transaction or after one older than it was restored.
+    StaleSavepoint
+    /// Another write transaction is active and the call promised not to wait.
+    WriterActive
+    /// Another process, or another handle in this one, has the database open.
+    Locked
+    /// There is no database at the path and the call did not ask to create one.
+    NotFound
+    /// A file already stands where a new database was to be created.
+    Exists
+    /// The file is not a BloodyKV database.
+    NotADatabase
+    /// The file was written by a format this build does not read.
+    UnsupportedFormat { version: u32, features: u32 }
+    /// The file is damaged. `page` is the page that failed, or 0 for the file as a whole.
+    Corrupt { page: u64, damage: Damage }
+    /// The disk or the quota is full. The transaction was rolled back, and the handle is as good
+    /// as before.
+    DiskFull
+    /// The operating system refused a file operation. Nothing was stored. After a failed `Sync`
+    /// the handle only reads until the database is reopened.
+    Io { op: IoOp, code: i32 }
+    /// The platform cannot do what the engine needs, such as mapping a file.
+    Unsupported { op: IoOp }
+    /// The commit record may or may not have reached the disk. Reopen the database to find out.
+    CommitUnknown
+    /// An earlier write failure left the file in doubt; the handle only reads until reopened.
+    Poisoned
+}
+
+@inline
+priv fn corrupt(page: u64, damage: Damage) -> Error { Error.Corrupt { page, damage } }
+
+priv fn errno_of(kind: std.sys.IoKind) -> i32 {
+    match kind {
+        .NotFound => std.os.ENOENT
+        .Denied => std.os.EACCES
+        .Exists => std.os.EEXIST
+        .NotDir => std.os.ENOTDIR
+        .IsDir => std.os.EISDIR
+        .Invalid => std.os.EINVAL
+        .WouldBlock => std.os.EAGAIN
+        .NotPermitted => std.os.EPERM
+        .Other { code } => code
+        _ => 0
+    }
+}
+
+/// `EDQUOT`, which `std.os` does not name: a full quota is a full disk to the caller.
+priv fn is_quota(code: i32) -> bool {
+    match std.os.target() {
+        .Linux => code == 122
+        .MacOs => code == 69
+        _ => false
+    }
+}
+
+/// An operating system failure during `op`, with a full disk told apart from a broken one.
+priv fn io_error(op: IoOp, e: std.sys.IoError) -> Error {
+    let code = errno_of(e.kind)
+    if code == std.os.ENOSPC || is_quota(code) { return Error.DiskFull }
+    if code == std.os.ENOSYS || code == std.os.ENOTSUP { return Error.Unsupported { op } }
+    Error.Io { op, code }
+}

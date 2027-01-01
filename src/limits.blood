@@ -1,0 +1,42 @@
+/// Sizes every part of the engine agrees on. The on-disk ones are specified in FORMAT.md.
+namespace bloodykv
+
+/// The smallest page size a database can be created with.
+pub const MIN_PAGE_SIZE: u64 = 4096
+/// The largest page size a database can be created with.
+pub const MAX_PAGE_SIZE: u64 = 65536
+/// The page size `Options` asks for unless told otherwise.
+pub const DEFAULT_PAGE_SIZE: u64 = 4096
+/// The longest table name, in bytes.
+pub const MAX_TABLE_NAME: u64 = 255
+/// The longest value, in bytes.
+pub const MAX_VALUE_LEN: u64 = 0xffff_ffff
+
+priv const PAGE_HEADER: u64 = 40
+priv const SLOT_SIZE: u64 = 8
+priv const CHILD_SIZE: u64 = 8
+
+/// The two meta slots occupy pages 0 and 1; everything else starts here.
+priv const FIRST_PAGE: u64 = 2
+
+/// Deeper than any tree that fits in the page number space; stops a cyclic file early.
+priv const MAX_LEVEL: u8 = 40
+
+@inline
+priv fn is_page_size(n: u64) -> bool {
+    n >= MIN_PAGE_SIZE && n <= MAX_PAGE_SIZE && (n & (n - 1)) == 0
+}
+
+/// The most bytes one cell (key suffix and payload) may take, so that four always fit in a page
+/// and a split never produces a half that overflows.
+@inline
+priv fn cell_limit(page_size: u64) -> u64 { (page_size - PAGE_HEADER) / 4 - SLOT_SIZE }
+
+/// The longest key a database with this page size accepts.
+pub fn max_key_len(page_size: u64) -> u64 { cell_limit(page_size) - LONG_PAYLOAD }
+
+/// Whether a value is kept in its leaf rather than in pages of its own.
+@inline
+priv fn fits_inline(page_size: u64, key_len: u64, value_len: u64) -> bool {
+    key_len + VALUE_TAG + value_len <= cell_limit(page_size)
+}

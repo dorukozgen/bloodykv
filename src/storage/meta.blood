@@ -1,0 +1,162 @@
+/// The commit record. Pages 0 and 1 each hold one; a commit overwrites the older, so the newest
+/// record that checks out is always the last commit that finished, whatever a crash did to the
+/// other.
+namespace bloodykv
+
+/// The on-disk format this build writes, and the only one it reads.
+pub const FORMAT_VERSION: u32 = 1
+
+priv const META_SLOTS: u64 = 2
+/// The fixed part of a meta page; the free-space log's tail follows it.
+priv const META_FIXED: u64 = 128
+
+priv const META_AT_CHECKSUM: u64 = 8
+priv const META_AT_VERSION: u64 = 16
+priv const META_AT_PAGE_SIZE: u64 = 20
+priv const META_AT_FEATURES: u64 = 24
+priv const META_AT_TXN: u64 = 32
+priv const META_AT_PAGE_COUNT: u64 = 40
+priv const META_AT_CATALOG: u64 = 48
+priv const META_AT_TABLES: u64 = 56
+priv const META_AT_LOG_HEAD: u64 = 64
+priv const META_AT_LOG_PAGES: u64 = 72
+priv const META_AT_BASE_PAGES: u64 = 80
+priv const META_AT_TAIL_LEN: u64 = 88
+
+@inline
+priv fn is_magic(p: [u8]) -> bool { p.len() >= 8 && p[..8].eq(b"BLOODYKV") }
+
+/// Everything a commit publishes.
+priv struct Meta {
+    page_size: u64
+    txn: u64
+    page_count: u64
+    /// The root of the catalog, the tree that maps table names to their roots.
+    catalog: u64
+    tables: u64
+    log_head: u64
+    log_pages: u64
+    base_pages: u64
+    tail: std.bytes.Bytes
+}
+
+/// What a meta slot turned out to hold.
+priv enum Slot {
+    Valid { meta: Meta }
+    /// Not a BloodyKV file, or nothing written yet.
+    Foreign
+    /// Ours, but from a format this build does not know.
+    Newer { version: u32, features: u32 }
+    /// Ours, but the record does not check out: a torn or interrupted commit.
+    Damaged
+}
+
+@inline
+priv fn meta_tail_room(page_size: u64) -> u64 { page_size - META_FIXED }
+
+priv fn meta_sum(p: [u8], slot: u64) -> u64 { std.hash.xxh64(p[META_AT_VERSION..], slot) }
+
+/// The bytes of slot `slot` for `m`.
+priv fn meta_encode(m: Meta, slot: u64) -> Vec<u8> {
+    let p: Vec<u8> = Vec.filled(m.page_size, 0)
+    meta_encode_into(mut p.view_of_mut(), m, slot)
+    p
+}
+
+priv fn meta_encode_into(mut p: [u8], m: Meta, slot: u64) {
+    let _ = std.slice.copy_bytes(mut p[..8], b"BLOODYKV")
+    std.bytes.store_u32_le_slice(mut p, META_AT_VERSION, FORMAT_VERSION)
+    std.bytes.store_u32_le_slice(mut p, META_AT_PAGE_SIZE, m.page_size.to_u32())
+    std.bytes.store_u64_le_slice(mut p, META_AT_TXN, m.txn)
+    std.bytes.store_u64_le_slice(mut p, META_AT_PAGE_COUNT, m.page_count)
+    std.bytes.store_u64_le_slice(mut p, META_AT_CATALOG, m.catalog)
+    std.bytes.store_u64_le_slice(mut p, META_AT_TABLES, m.tables)
+    std.bytes.store_u64_le_slice(mut p, META_AT_LOG_HEAD, m.log_head)
+    std.bytes.store_u64_le_slice(mut p, META_AT_LOG_PAGES, m.log_pages)
+    std.bytes.store_u64_le_slice(mut p, META_AT_BASE_PAGES, m.base_pages)
+    std.bytes.store_u32_le_slice(mut p, META_AT_TAIL_LEN, m.tail.len().to_u32())
+    let _ = std.slice.copy_bytes(mut p[META_FIXED..META_FIXED + m.tail.len()], m.tail)
+    let sum = meta_sum(p, slot)
+    std.bytes.store_u64_le_slice(mut p, META_AT_CHECKSUM, sum)
+}
+
+/// Reads slot `slot` from `p`, which starts at the slot and may run past its end.
+priv fn meta_decode(p: [u8], slot: u64) -> Slot {
+    if p.len() < META_FIXED || !is_magic(p) { return .Foreign }
+    let version = std.bytes.load_u32_le(p, META_AT_VERSION)
+    let features = std.bytes.load_u32_le(p, META_AT_FEATURES)
+    let page_size = std.bytes.load_u32_le(p, META_AT_PAGE_SIZE).to_u64()
+    if !is_page_size(page_size) || p.len() < page_size { return .Damaged }
+    let page = p[..page_size]
+    if meta_sum(page, slot) != std.bytes.load_u64_le(p, META_AT_CHECKSUM) { return .Damaged }
+    if version != FORMAT_VERSION || features != 0 { return .Newer { version, features } }
+    let tail_len = std.bytes.load_u32_le(p, META_AT_TAIL_LEN).to_u64()
+    let page_count = std.bytes.load_u64_le(p, META_AT_PAGE_COUNT)
+    if tail_len > meta_tail_room(page_size) || page_count < FIRST_PAGE || page_count >= PAGE_LIMIT { return .Damaged }
+    let tail = std.bytes.Bytes.new()
+    tail.push_bytes(page[META_FIXED..META_FIXED + tail_len])
+    .Valid {
+        meta: Meta {
+            page_size,
+            txn: std.bytes.load_u64_le(p, META_AT_TXN),
+            page_count,
+            catalog: std.bytes.load_u64_le(p, META_AT_CATALOG),
+            tables: std.bytes.load_u64_le(p, META_AT_TABLES),
+            log_head: std.bytes.load_u64_le(p, META_AT_LOG_HEAD),
+            log_pages: std.bytes.load_u64_le(p, META_AT_LOG_PAGES),
+            base_pages: std.bytes.load_u64_le(p, META_AT_BASE_PAGES),
+            tail,
+        },
+    }
+}
+
+/// The commit a database file opens at.
+priv struct Recovered {
+    meta: Meta
+    /// The slot `meta` came from; the next commit goes to the other.
+    slot: u64
+    /// The transaction whose snapshot the other slot still describes, or `meta`'s own when the
+    /// other slot holds nothing usable and so needs nothing kept for it.
+    settled: u64
+    /// How many pages that snapshot counts.
+    settled_pages: u64
+}
+
+priv fn recovered(move meta: Meta, slot: u64, settled: u64, settled_pages: u64) -> Recovered {
+    Recovered { meta, slot, settled, settled_pages }
+}
+
+/// Picks the newest commit record in a file that checks out.
+priv fn meta_recover(file: [u8]) -> Recovered fails { Error } {
+    let first = meta_decode(file, 0)
+    // The second slot starts one page in, and only a valid slot can say how long that is.
+    let sizes: Vec<u64> = match first {
+        .Valid { meta } => [meta.page_size]
+        _ => [4096, 8192, 16384, 32768, 65536]
+    }
+    let second: Slot = .Foreign
+    for size in sizes {
+        if file.len() < size { break }
+        let got = meta_decode(file[size..], 1)
+        let fits = match got {
+            .Valid { meta } => meta.page_size == size
+            .Newer { .. } => true
+            _ => false
+        }
+        if fits { second = got; break }
+    }
+    match move (first, second) {
+        // A newer build has written to this file. Falling back to the slot we can read would
+        // overwrite its work, so refuse even when one slot is fine.
+        (.Newer { version, features }, _) | (_, .Newer { version, features }) => {
+            fail Error.UnsupportedFormat { version, features }
+        }
+        (.Valid { meta: a }, .Valid { meta: b }) => {
+            if a.txn > b.txn { recovered(move a, 0, b.txn, b.page_count) } else { recovered(move b, 1, a.txn, a.page_count) }
+        }
+        (.Valid { meta }, _) => { let (t, n) = (meta.txn, meta.page_count); recovered(move meta, 0, t, n) }
+        (_, .Valid { meta }) => { let (t, n) = (meta.txn, meta.page_count); recovered(move meta, 1, t, n) }
+        (.Foreign, _) => fail Error.NotADatabase
+        (.Damaged, _) => fail corrupt(0, .Meta)
+    }
+}

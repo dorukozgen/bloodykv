@@ -1,0 +1,98 @@
+/// The page header, page references and checksums, as FORMAT.md specifies them.
+///
+/// A reference is a page number in its low 40 bits and, in its high 24, the top bits of that
+/// page's checksum. Every pointer therefore authenticates its target: a write the disk lost, or
+/// put in the wrong place, leaves a page that no longer answers to the reference naming it, even
+/// when that stale page is valid by itself.
+namespace bloodykv
+
+priv const KIND_BRANCH: u8 = 1
+priv const KIND_LEAF: u8 = 2
+priv const KIND_OVERFLOW: u8 = 3
+priv const KIND_SPACE: u8 = 4
+
+// Byte offsets within the 40-byte header every page but the meta slots starts with.
+priv const AT_CHECKSUM: u64 = 0
+priv const AT_TXN: u64 = 8
+priv const AT_KIND: u64 = 16
+priv const AT_LEVEL: u64 = 17
+priv const AT_COUNT: u64 = 18
+priv const AT_PREFIX: u64 = 20
+priv const AT_HEAP: u64 = 22
+priv const AT_DEAD: u64 = 24
+priv const AT_RESERVED: u64 = 26
+priv const AT_LINK: u64 = 32
+
+/// The reference that points nowhere: an empty tree, or the end of a chain.
+priv const NO_REF: u64 = 0
+priv const REF_NUMBER: u64 = 0xff_ffff_ffff
+priv const REF_TAG_SHIFT: u64 = 40
+/// Marks a reference to a page the write transaction still holds in memory. It is the top bit of
+/// the page number, which no file reaches, and never leaves memory.
+priv const REF_FRAME: u64 = 0x80_0000_0000
+/// One past the highest page number a reference can hold.
+priv const PAGE_LIMIT: u64 = 0x80_0000_0000
+
+@inline(always)
+priv fn ref_make(number: u64, checksum: u64) -> u64 {
+    number | ((checksum >> REF_TAG_SHIFT) << REF_TAG_SHIFT)
+}
+@inline(always)
+priv fn ref_number(r: u64) -> u64 { r & REF_NUMBER }
+@inline(always)
+priv fn ref_is_frame(r: u64) -> bool { (r & REF_FRAME) != 0 }
+@inline(always)
+priv fn ref_of_frame(frame: u64) -> u64 { REF_FRAME | frame }
+@inline(always)
+priv fn ref_frame(r: u64) -> u64 { r & (REF_FRAME - 1) }
+
+/// Whether `r`, read from the file, can name a page of a file with `page_count` pages.
+@inline
+priv fn ref_in_file(r: u64, page_count: u64) -> bool {
+    let n = ref_number(r)
+    n >= FIRST_PAGE && n < page_count
+}
+
+@inline(always)
+priv fn page_checksum(p: [u8]) -> u64 { std.bytes.load_u64_le(p, AT_CHECKSUM) }
+@inline(always)
+priv fn page_txn(p: [u8]) -> u64 { std.bytes.load_u64_le(p, AT_TXN) }
+@inline(always)
+priv fn page_kind(p: [u8]) -> u8 { p[AT_KIND] }
+@inline(always)
+priv fn page_level(p: [u8]) -> u8 { p[AT_LEVEL] }
+@inline(always)
+priv fn page_link(p: [u8]) -> u64 { std.bytes.load_u64_le(p, AT_LINK) }
+@inline(always)
+priv fn page_set_link(mut p: [u8], link: u64) { std.bytes.store_u64_le_slice(mut p, AT_LINK, link) }
+
+/// The checksum of a page: everything after the checksum field, seeded with the page's number so
+/// the right bytes in the wrong place do not check out.
+@inline
+priv fn page_sum(covered: [u8], number: u64) -> u64 { std.hash.xxh64(covered[AT_TXN..], number) }
+
+/// Stamps a finished page with its transaction and checksum and answers the reference to it.
+priv fn page_seal(mut p: [u8], number: u64, txn: u64) -> u64 {
+    std.bytes.store_u64_le_slice(mut p, AT_TXN, txn)
+    let sum = page_sum(p, number)
+    std.bytes.store_u64_le_slice(mut p, AT_CHECKSUM, sum)
+    ref_make(number, sum)
+}
+
+/// Whether the page carries the checksum `r` was made with. Cheap enough for every visit; only
+/// [[page_is_intact]] says the bytes still match it.
+@inline(always)
+priv fn page_answers_to(p: [u8], r: u64) -> bool {
+    (page_checksum(p) >> REF_TAG_SHIFT) == (r >> REF_TAG_SHIFT)
+}
+
+/// Whether the bytes of `covered` still match the checksum stored in them and named by `r`.
+priv fn page_is_intact(covered: [u8], r: u64) -> bool {
+    page_answers_to(covered, r) && page_sum(covered, ref_number(r)) == page_checksum(covered)
+}
+
+/// How many pages a value of `len` bytes takes on its own, header included.
+@inline
+priv fn overflow_pages(len: u64, page_size: u64) -> u64 {
+    (PAGE_HEADER + len + page_size - 1) / page_size
+}

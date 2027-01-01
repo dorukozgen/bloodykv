@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The installer and the compiler come from the release that workspace.blood pins. The installer
+  # checks the compiler against the checksums published with that release.
+  BLOOD_VERSION: 0.0.30
+  BLOOD_COMMIT: c28f09053cb2fdabfd3bd6ee6aa8222ad3614309
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Check and lint
+            run: blood check && blood lint
+          - name: Tests
+            run: blood test
+          - name: Tests, optimized build
+            run: blood test --release
+          - name: Allocator, more histories
+            run: blood test --release -k "the allocator" --seeds 1000:200
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends clang lld
+      - name: Install Blood
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' --output "$RUNNER_TEMP/install.sh" \
+            "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: ${{ matrix.name }}
+        run: ${{ matrix.run }}

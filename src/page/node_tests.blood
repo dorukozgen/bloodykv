@@ -1,0 +1,157 @@
+namespace bloodykv
+
+priv const PS: u64 = MIN_PAGE_SIZE
+
+priv fn t_leaf() -> Vec<u8> {
+    let p: Vec<u8> = Vec.filled(PS, 0)
+    node_begin(mut p.view_of_mut(), KIND_LEAF, 0, [], [])
+    p
+}
+
+/// Inserts a key that starts with the node's prefix; answers false when there is no gap for it.
+priv fn t_put(mut p: [u8], key: [u8], value: [u8]) -> bool {
+    let spot = node_find(p, key)
+    assert !spot.hit
+    let open = node_open_cell(mut p, spot.at, key[node_prefix_len(p)..], VALUE_TAG + value.len())
+    if open is .Some(at) {
+        set_u16(mut p, at, value.len())
+        let _ = std.slice.copy_bytes(mut p[at + VALUE_TAG..at + VALUE_TAG + value.len()], value)
+        true
+    } else { false }
+}
+
+priv fn t_value(p: [u8], i: u64) -> [u8] {
+    match leaf_stored(p, i) {
+        .Inline { at, len } => p[at..at + len]
+        .Long { .. } => []
+    }
+}
+
+priv fn t_key(p: [u8], i: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    node_key_into(p, i, mut out)
+    out.into_vec()
+}
+
+test "a leaf keeps keys sorted whatever order they arrive in" {
+    let p = t_leaf()
+    for k in ["m", "c", "x", "", "ca", "b"] { assert t_put(mut p.view_of_mut(), k, k) }
+    let seen = [std.text.from_utf8_lossy(t_key(p, i)) for i in 0..node_count(p)]
+    assert seen == ["", "b", "c", "ca", "m", "x"]
+    assert t_value(p, 3) == b"ca"
+    assert node_damage(p, 2) == .None
+    assert node_find(p, b"c") == Spot { at: 2, hit: true }
+    assert node_find(p, b"cz") == Spot { at: 4, hit: false }
+}
+
+test "keys that differ only past the head, or only in length, still sort as bytes" {
+    let p = t_leaf()
+    let keys: Vec<Vec<u8>> = [b"abcd", b"abcd\x00", b"abcde", b"abc", b"abc\x00", b"abc\x00\x00"]
+    for k in keys { assert t_put(mut p.view_of_mut(), k, []) }
+    let sorted = keys.clone()
+    sorted.sort_by { a, b => std.bytes.cmp(a, b) }
+    for i in 0..sorted.len() {
+        assert t_key(p, i) == sorted[i]
+        assert node_find(p, sorted[i]) == Spot { at: i, hit: true }
+    }
+    assert node_damage(p, 2) == .None
+}
+
+test "rebuilding shares the common prefix, keeps every cell and frees dead bytes" {
+    let p = t_leaf()
+    for i in 10u64..60 { assert t_put(mut p.view_of_mut(), "user:$i", "v$i") }
+    for _ in 0u64..10 { node_remove_cell(mut p.view_of_mut(), 20) }
+    assert node_dead(p) > 0
+    let used = node_used(p)
+    let shared = node_shared(p, 0, node_count(p))
+    assert shared == 5
+    let q: Vec<u8> = Vec.filled(PS, 0xee)
+    node_rebuild(mut q.view_of_mut(), p, shared)
+    assert node_damage(q, 2) == .None && node_dead(q) == 0
+    assert node_used_with(p, shared) == node_used(q) && node_used(q) < used
+    assert node_count(q) == 40
+    for i in 0u64..40 { assert t_key(q, i) == t_key(p, i) && t_value(q, i).to_vec() == t_value(p, i).to_vec() }
+    // And back to a shorter prefix, as inserting a key outside it needs.
+    let r: Vec<u8> = Vec.filled(PS, 0)
+    node_rebuild(mut r.view_of_mut(), q, 2)
+    assert node_damage(r, 2) == .None && node_prefix(r) == b"us" && node_used_with(q, 2) == node_used(r)
+    for i in 0u64..40 { assert t_key(r, i) == t_key(p, i) }
+}
+
+test "a key outside the shared prefix belongs before or after every cell" {
+    let p: Vec<u8> = Vec.filled(PS, 0)
+    node_begin(mut p.view_of_mut(), KIND_LEAF, 0, b"us", b"er:")
+    for i in 0u64..3 { assert t_put(mut p.view_of_mut(), "user:$i", []) }
+    assert node_find(p, b"user") == Spot { at: 0, hit: false }
+    assert node_find(p, b"usea") == Spot { at: 0, hit: false }
+    assert node_find(p, b"users") == Spot { at: 3, hit: false }
+    assert node_find(p, b"") == Spot { at: 0, hit: false }
+    assert node_find(p, b"user:1") == Spot { at: 1, hit: true }
+}
+
+priv fn t_set_ref(mut p: [u8], at: u64, r: u64) { std.bytes.store_u64_le_slice(mut p, at, r) }
+priv fn t_route(p: [u8], key: [u8]) -> u64 { branch_child(p, branch_find(p, key)) }
+
+test "a branch sends every key to the child that covers it" {
+    let p: Vec<u8> = Vec.filled(PS, 0)
+    node_begin(mut p.view_of_mut(), KIND_BRANCH, 1, [], [])
+    page_set_link(mut p.view_of_mut(), 10)
+    let keys: [u8] = b"dkt"
+    for i in 0u64..3 {
+        let at = node_open_cell(mut p.view_of_mut(), i, keys[i..i + 1], CHILD_SIZE) ?? 0
+        t_set_ref(mut p.view_of_mut(), at, 11 + i)
+    }
+    assert t_route(p, b"") == 10 && t_route(p, b"c") == 10 && t_route(p, b"d") == 11 && t_route(p, b"jz") == 11
+    assert t_route(p, b"k") == 12 && t_route(p, b"t") == 13 && t_route(p, b"zz") == 13
+    branch_set_child(mut p.view_of_mut(), 0, 20)
+    branch_set_child(mut p.view_of_mut(), 2, 22)
+    assert t_route(p, b"a") == 20 && t_route(p, b"m") == 22
+    assert node_damage(p, 30) == .None && node_damage(p, 22) == .Some(Damage.Reference)
+}
+
+test "no single corrupted byte makes validation trap" {
+    let p = t_leaf()
+    for i in 0u64..40 { assert t_put(mut p.view_of_mut(), "key:${i * 7919}", "value $i") }
+    let q: Vec<u8> = Vec.filled(PS, 0)
+    node_rebuild(mut q.view_of_mut(), p, node_shared(p, 0, node_count(p)))
+    let caught: u64 = 0
+    for at in 0..PS {
+        for flip in [0x01u8, 0x80, 0xff] {
+            q[at] = q[at] ^ flip
+            if node_damage(q, 100).is_some() { caught += 1 }
+            q[at] = q[at] ^ flip
+        }
+    }
+    assert caught > 300
+    assert node_damage(q, 100) == .None
+}
+
+test "random edits match a sorted model" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let p = t_leaf()
+    let scratch: Vec<u8> = Vec.filled(PS, 0)
+    let model: Vec<(Vec<u8>, Vec<u8>)> = []
+    for _ in 0u64..3000 {
+        let key: Vec<u8> = b"k/"
+        for _ in 0..rng.below(5) { key.push(97 + rng.below(3).to_u8()) }
+        let at = model.view_of().partition_point { e => std.bytes.cmp(e.0, key) is .Less }
+        let hit = at < model.len() && model[at].0 == key
+        let shares = key.view_of().starts_with(node_prefix(p))
+        if shares { assert node_find(p, key) == Spot { at, hit } }
+        if hit {
+            node_remove_cell(mut p.view_of_mut(), at)
+            let _ = model.remove(at)?
+        } else if shares {
+            let value: Vec<u8> = Vec.filled(rng.below(60), rng.below(256).to_u8())
+            if t_put(mut p.view_of_mut(), key, value) {
+                model.insert(at, (key.clone(), value.clone()))?
+            } else {
+                let keep = if rng.below(2) == 0 { 0 } else { node_shared(p, 0, node_count(p)) }
+                node_rebuild(mut scratch.view_of_mut(), p, keep)
+                std.mem.swap(mut p, mut scratch)
+            }
+        }
+        assert node_count(p) == model.len() && node_damage(p, 2) == .None
+    }
+    for i in 0..model.len() { assert t_key(p, i) == model[i].0 && t_value(p, i).to_vec() == model[i].1 }
+}
