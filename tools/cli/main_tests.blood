@@ -1,0 +1,37 @@
+namespace bloodykv_cli
+
+/// Runs a command on the files of the test's file system. Answers its status and what it printed
+/// since the last one.
+priv fn t_run(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.CaptureControl.clear_stdout()
+    let status = run(args)
+    (status, std.sys.Stdio.CaptureControl.stdout_text() ?? "")
+}
+
+test "set, get, scan and remove, with bytes that are not text" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert t_run(["get", "/a.bkv", "t", "k"]).0 == 1
+        assert t_run(["put", "/a.bkv", "t", "k\\x00\\\\", "v\\xff"]) == (0, "")
+        assert t_run(["put", "/a.bkv", "t", "key", "value"]) == (0, "")
+        assert t_run(["get", "/a.bkv", "t", "key"]) == (0, "value\n")
+        assert t_run(["get", "/a.bkv", "t", "nope"]).0 == 1
+        assert t_run(["scan", "/a.bkv", "t"]) == (0, "k\\x00\\\\\tv\\xff\nkey\tvalue\n")
+        assert t_run(["scan", "/a.bkv", "t", "ke"]) == (0, "key\tvalue\n")
+        assert t_run(["verify", "/a.bkv"]) == (0, "ok: commit 3, 1 tables, 2 entries, 6 pages\n")
+        assert t_run(["remove", "/a.bkv", "t", "key"]).0 == 0 && t_run(["remove", "/a.bkv", "t", "key"]).0 == 1
+        assert t_run(["compact", "/a.bkv", "/b.bkv"]).0 == 0 && t_run(["compact", "/a.bkv", "/b.bkv"]).0 == 1
+        assert t_run(["scan", "/b.bkv", "t"]) == (0, "k\\x00\\\\\tv\\xff\n")
+        let (status, text) = t_run(["info", "/b.bkv"])
+        assert status == 0 && text.contains("tables       1") && text.contains("entries    1")
+        assert t_run(["drop", "/a.bkv", "t"]).0 == 0 && t_run(["scan", "/a.bkv", "t"]).0 == 1
+    }
+}
+
+test "calls that make no sense print the usage" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let none: Vec<str> = []
+        assert t_run(none).0 == 2 && t_run(["info"]).0 == 2 && t_run(["fly", "/a.bkv"]).0 == 2
+        assert t_run(["put", "/a.bkv", "t", "k"]).0 == 2 && t_run(["put", "/a.bkv", "t", "k\\xzz", "v"]).0 == 2
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("usage: bloodykv COMMAND")
+    }
+}

@@ -1,6 +1,6 @@
-/// Every package in this repository. The engine is the package at the root; tools and benchmarks
+/// Every package in this repository. The engine is the package at the root; tools and examples
 /// are members of their own, so depending on the engine never pulls them in.
 Workspace {
-    members: ["."]
+    members: [".", "examples", "tools/cli"]
     toolchain: "0.0.30"
 }
