@@ -1,0 +1,69 @@
+namespace bloodykv
+
+priv fn t_meta(page_size: u64, txn: u64) -> Meta {
+    let tail = std.bytes.Bytes.new()
+    log_push(mut tail, OP_BASE, txn, FIRST_PAGE)
+    Meta { page_size, txn, page_count: FIRST_PAGE, catalog: 0, tables: 0, log_head: 0, log_pages: 0, base_pages: 0, tail }
+}
+
+priv fn t_file(page_size: u64, a: u64, b: u64) -> Vec<u8> {
+    let file = meta_encode(t_meta(page_size, a), 0)
+    file.push_bytes(meta_encode(t_meta(page_size, b), 1))
+    file
+}
+
+/// Recomputes a slot's checksum after the test edited it.
+priv fn t_resum(mut file: Vec<u8>, n: u64) {
+    let at = n * 4096
+    let sum = meta_sum(file.view_of()[at..at + 4096], n)
+    file.put_u64_le(at + META_AT_CHECKSUM, sum)
+}
+
+test "recovery opens the newest slot and remembers what the other protects" {
+    for size in [4096u64, 65536] {
+        let r = meta_recover(t_file(size, 6, 7))?
+        assert r.meta.txn == 7 && r.slot == 1 && r.settled == 6 && r.meta.page_size == size
+        let r = meta_recover(t_file(size, 8, 7))?
+        assert r.meta.txn == 8 && r.slot == 0 && r.settled == 7
+    }
+}
+
+test "a torn slot falls back to the other, whichever it is and whatever the page size" {
+    for size in [4096u64, 8192, 65536] {
+        for torn in 0u64..2 {
+            let file = t_file(size, 8, 9)
+            file[torn * size + 600] = file[torn * size + 600] ^ 1
+            let r = meta_recover(file)?
+            assert r.slot == 1 - torn && r.settled == r.meta.txn
+            assert r.meta.txn == if torn == 0 { 9 } else { 8 }
+        }
+    }
+}
+
+test "every byte of a slot is covered by its checksum" {
+    let good = t_file(4096, 8, 9)
+    for at in 0u64..4096 {
+        let file = good.clone()
+        file[4096 + at] = file[4096 + at] ^ 0x10
+        assert meta_recover(file)?.meta.txn == 8
+    }
+}
+
+test "what is not a database is told apart from what is damaged or too new" {
+    let text: [u8] = b"just some notes, long enough to be looked at ........................................................................................"
+    assert (try meta_recover(text)).err() == .Some(Error.NotADatabase)
+    assert (try meta_recover([])).err() == .Some(Error.NotADatabase)
+    let file = t_file(4096, 8, 9)
+    file[700] = 1
+    file[4096 + 700] = 1
+    assert (try meta_recover(file)).err() == .Some(Error.Corrupt { page: 0, damage: .Meta })
+    // One slot from a newer format is enough to refuse, even though the other still reads fine.
+    let file = t_file(4096, 8, 9)
+    file[META_AT_VERSION] = 2
+    t_resum(mut file, 0)
+    assert (try meta_recover(file)).err() == .Some(Error.UnsupportedFormat { version: 2, features: 0 })
+    let file = t_file(4096, 8, 9)
+    file[4096 + META_AT_FEATURES] = 4
+    t_resum(mut file, 1)
+    assert (try meta_recover(file)).err() == .Some(Error.UnsupportedFormat { version: 1, features: 4 })
+}
