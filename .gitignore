@@ -1,6 +1,6 @@
 # Blood build products and local stores
 /.blood/
-/target/
+target/
 /dist/
 *.o
 *.ll
