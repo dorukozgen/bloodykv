@@ -59,15 +59,16 @@ and what to watch out for. [`examples/`](examples/) has complete programs.
 ## How fast it is
 
 Nanoseconds for each operation, with a million entries of 16 + 100 bytes that fit in memory; the median
-of three rounds on a laptop.
+of five rounds on a laptop.
 
 | | BloodyKV | LMDB | redb | SQLite |
 |---|---:|---:|---:|---:|
-| random lookup, 1 thread | 481 | 703 | 953 | 1,326 |
-| random lookup, 8 threads | 80 | 119 | 271 | 319 |
-| entry of a full scan | 37 | 35 | 94 | 159 |
-| random insert, all in one transaction | 839 | 1,424 | 2,314 | 2,923 |
-| one update for each durable commit | 478,000 | 465,000 | 284,000 | 306,000 |
+| random lookup, 1 thread | 437 | 675 | 904 | 1,084 |
+| random lookup, 8 threads | 70 | 105 | 222 | 240 |
+| entry of a full scan | 30 | 24 | 94 | 161 |
+| random insert, all in one transaction | 595 | 970 | 1,900 | 2,644 |
+| one update for each durable commit, two flushes | 425,000 | 420,000 | - | - |
+| one update for each durable commit, one flush | 231,000 | - | 268,000 | 283,000 |
 
 [The whole table](benchmarks/README.md) comes with the programs to repeat it, what the numbers mean and
 what they leave out, such as databases larger than memory.

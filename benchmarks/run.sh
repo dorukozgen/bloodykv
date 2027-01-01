@@ -30,6 +30,9 @@ for ((round = 1; round <= rounds; round++)); do
   for engine in "${engines[@]}"; do
     dir=$work/$engine-$round
     mkdir "$dir"
+    # What the last run wrote and removed must not slow this one down.
+    sync -f "$out"
+    sleep 3
     echo "round $round: $engine" >&2
     if [ "$engine" = bloodykv ]; then
       "$work/bloodykv_bench" "$dir" "$entries" "$commits" >>"$work/$engine.jsonl"

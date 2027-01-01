@@ -138,7 +138,10 @@ priv fn run(dir: str, n: u64, commits: u64) needs { std.sys.Fs, std.sys.Stdio, s
         }?
         note("range of 10 from a random key", scans, std.perf.now_ns() - t0, mut none, "") ?? ()
 
-        for (size, rounds) in [(1u64, commits), (100, commits / 2)] {
+        for (size, rounds, how) in [
+            (1u64, commits, bloodykv.Durability.Immediate), (1, commits, .SingleFlush),
+            (100, commits / 2, .Immediate), (100, commits / 2, .SingleFlush),
+        ] {
             let lat: Vec<u64> = Vec.with_capacity(rounds)
             let w0 = written()
             let t0 = std.perf.now_ns()
@@ -146,7 +149,8 @@ priv fn run(dir: str, n: u64, commits: u64) needs { std.sys.Fs, std.sys.Stdio, s
             let v: [u8; 100] = [0; 100]
             for c in 0..rounds {
                 let s = std.perf.now_ns()
-                db.write { mut tx =>
+                let tx = db.begin_write()?
+                let filled = try {
                     let t = tx.open_table("random")?
                     for j in 0..size {
                         let i = mix(c * size + j)
@@ -154,11 +158,14 @@ priv fn run(dir: str, n: u64, commits: u64) needs { std.sys.Fs, std.sys.Stdio, s
                         value_of(i, mut v)
                         let _ = tx.insert(t, k, v)?
                     }
-                }?
+                }
+                if filled is .Err(e) { tx.rollback(); fail e }
+                let _ = tx.commit_with(how)?
                 lat.push(std.perf.now_ns() - s)
             }
             let ns = std.perf.now_ns() - t0
-            note("update $size per durable commit", rounds * size, ns, mut lat, ",\"bytes_written\":${written() - w0}") ?? ()
+            let name = if how is .SingleFlush { "update $size per durable commit, single flush" } else { "update $size per durable commit" }
+            note(name, rounds * size, ns, mut lat, ",\"bytes_written\":${written() - w0}") ?? ()
         }
 
         let t0 = std.perf.now_ns()
