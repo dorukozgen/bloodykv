@@ -1,6 +1,7 @@
 # Blood build products and local stores
 /.blood/
 target/
+__pycache__/
 /dist/
 *.o
 *.ll

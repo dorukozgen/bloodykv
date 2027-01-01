@@ -1,0 +1,112 @@
+/// The rule for reusing pages, watched from outside. A snapshot is made of the pages a walk over its
+/// trees comes by, and of the free-space log that goes with it. Whoever needs a snapshot needs all of
+/// them as they are. So no write may ever touch one, whatever the allocator has to say about it.
+namespace bloodykv
+
+/// The pages the newest snapshot is made of.
+priv fn t_snapshot_pages(db: Database) -> PageSet needs { std.sys.Fs } fails { Error } {
+    let set = pageset_new()
+    db.read { mut tx =>
+        let _ = tree_census(tx, tx.live.catalog, mut set)?
+        for name in tx.table_names()? {
+            let t = tx.open_table(name)?
+            let _ = tree_census(tx, read_tree(tx, t)?, mut set)?
+        }
+    }?
+    let chain: Vec<u64> = db.inner.with { i =>
+        i.state.with { mut s => match s.writer { .Some(w) => w.space.chain.clone(), .None => [] } }
+    }
+    for r in chain { assert pageset_add(mut set, Run { start: ref_number(r), len: 1 }) }
+    set
+}
+
+priv fn t_taken_ops(r: Recorder) -> Vec<DiskOp> { r.inner.with_mutex { mut log => std.mem.take(mut log.ops) } }
+
+/// Closes one of several read transactions.
+priv fn t_close_reader(mut readers: Vec<ReadTx>, at: u64) needs { std.sys.Fs } {
+    let above = Vec.new_linear<ReadTx>()
+    while readers.len_linear() > at + 1 { if (try readers.pop_linear()) is .Ok(tx) { above.push_linear(move tx) } }
+    if (try readers.pop_linear()) is .Ok(tx) { tx.close() }
+    while (try above.pop_linear()) is .Ok(tx) { readers.push_linear(move tx) }
+    above.drain_with { move tx => tx.close() }
+}
+
+/// One transaction with everything that makes it write early or in vain. Answers the newest version
+/// afterwards.
+priv fn t_any_transaction(db: Database, mut world: T_World, mut rng: std.rand.Rng, how: Durability) -> u64 needs { std.sys.Fs } fails { Error } {
+    let shape = T_Shape { keys: 60, steps: 12, long_in: 10 }
+    let next = world.clone()
+    let tx = db.begin_write()?
+    let before = tx.version()
+    let done = try {
+        t_change(mut tx, mut next, mut rng, shape)?
+        if rng.below(4) == 0 {
+            let (here, then) = (tx.savepoint()?, next.clone())
+            t_change(mut tx, mut next, mut rng, shape)?
+            if rng.below(2) == 0 { tx.restore(here)?; next = then }
+        }
+    }
+    if done is .Err(e) { tx.rollback(); fail e }
+    if rng.below(6) == 0 { tx.rollback(); return before }
+    let version = tx.commit_with(how)?
+    world = next
+    version
+}
+
+priv fn t_watch(r: Recorder, mut readers: Vec<ReadTx>, seed: u64) needs { std.sys.Fs } fails { Error } {
+    let rng = std.rand.seeded(seed)
+    let sizes: [u64; 3] = [4096, 8192, 16384]
+    let options = Options {
+        page_size: sizes[rng.below(3)], max_dirty_bytes: if rng.below(2) == 0 { 30000 } else { 1 << 28 },
+    }
+    let db = Database.open_with(DISK_PATH, options)?
+    defer { let _ = try Database.close(move db) }
+    // What each version is made of, and which ones somebody needs: the newest, those the two commit
+    // records describe, and those being read.
+    let made_of: Vec<PageSet> = [pageset_new(), pageset_new()]
+    let (newest, durable, settled) = (1u64, 1u64, 0u64)
+    let reading: Vec<u64> = []
+    let world = t_world()
+    for _ in 0u64..150 {
+        if reading.len() < 3 && rng.below(5) == 0 {
+            readers.push_linear(db.begin_read()?)
+            reading.push(newest)
+        } else if reading.len() > 0 && rng.below(8) == 0 {
+            let at = rng.below(reading.len())
+            t_close_reader(mut readers, at)
+            let _ = reading.remove(at) ?? 0
+        }
+        let needed = reading.clone()
+        for version in [newest, durable, settled] { needed.push(version) }
+        let _ = t_taken_ops(r)
+        let version = newest
+        let how = t_durability(mut rng)
+        if rng.below(10) == 0 { db.sync()? } else { version = t_any_transaction(db, mut world, mut rng, how)? }
+        for op in t_taken_ops(r) {
+            let .Write { at, bytes } = op else { continue }
+            for page in at / options.page_size..(at + bytes.len() + options.page_size - 1) / options.page_size {
+                if page >= FIRST_PAGE { for v in needed { assert !pageset_has(made_of[v], page) } }
+            }
+        }
+        if version > newest { made_of.push(t_snapshot_pages(db)?); newest = version }
+        // Nothing tells whether a transaction that changed nothing made earlier ones durable.
+        let on_disk = db.inner.with { i => i.state.with { mut s => s.sure } }
+        if on_disk > durable { settled = durable; durable = on_disk }
+        assert made_of.len() == newest + 1
+    }
+    let _ = db.verify()?
+    t_assert_world(db, world)?
+}
+
+test "no write touches a page that somebody still needs" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let r = t_recorder(DiskFault { at: 0, code: 0 })
+        provide { std.sys.MemFs, RecordedFs(r) } {
+            let readers = Vec.new_linear<ReadTx>()
+            let ran = try t_watch(r, mut readers, seed)
+            readers.drain_with { move tx => tx.close() }
+            assert ran.is_ok()
+        }
+        let _ = t_recorded(move r)
+    }
+}

@@ -16,8 +16,9 @@ may touch files, and `fails { Error }` that it can fail with an [`Error`](#error
 ### Database
 
 A handle to an open database. Handles may be shared with other tasks by reference or with
-[`Database.share`](#databaseshare), and transactions keep the database open on their own, so handles and
-transactions can be closed in any order. Forgetting to close one does not compile.
+[`Database.share`](#databaseshare). Transactions keep the database open on their own, so a read transaction may
+outlive the handle it came from; a write transaction should end first, see [`Database.close`](#databaseclose).
+Forgetting to close one does not compile.
 
 ```blood
 pub struct Database
@@ -58,8 +59,12 @@ pub fn Database.share(db: Database) -> Database
 
 #### Database.close
 
-Makes deferred commits durable and lets go of this handle. The file itself closes when the
-last handle and the last transaction are gone.
+Makes deferred commits durable and lets go of this handle, even if it fails. The file itself
+closes when the last handle and the last transaction are gone. Fails `Poisoned` if an earlier
+failure has made it impossible to keep the deferred commits.
+
+Waits for a running write transaction to end. A task that closes the database while it holds one
+waits for itself: forever.
 
 ```blood
 pub fn Database.close(move db: Database) needs { std.sys.Fs } fails { Error }
@@ -110,7 +115,8 @@ pub fn Database.write<R>(db: Database, body: (mut WriteTx) -> R from { body } fa
 
 #### Database.sync
 
-Makes every deferred commit durable. Waits for a running write transaction to end.
+Makes every deferred commit durable. Waits for a running write transaction to end, even for one of
+the same task, which then waits forever.
 
 ```blood
 pub fn Database.sync(db: Database) needs { std.sys.Fs } fails { Error }

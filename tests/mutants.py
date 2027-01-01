@@ -30,8 +30,8 @@ MUTANTS = {
     ),
     "commit record checksum ignored": (
         "src/storage/meta.blood",
-        "if meta_sum(page, slot) != std.bytes.load_u64_le(p, META_AT_CHECKSUM) { return .Damaged }",
-        "",
+        "meta_sum(page, slot) != std.bytes.load_u64_le(page, META_AT_CHECKSUM)",
+        "false",
         "power loss",
     ),
     "pages reused one commit too early": (
@@ -75,6 +75,24 @@ MUTANTS = {
         "tx.recorded && !tx.unclear &&",
         "tx.recorded &&",
         "wrote a place twice",
+    ),
+    "a given-up transaction forgotten by a sync": (
+        "src/database/commit.blood",
+        "    tx.unflushed_bytes = 0\n",
+        "    tx.unflushed_bytes = 0\n    tx.unclear = false\n",
+        "was given up does not pass",
+    ),
+    "unflushed blocks trusted after one check": (
+        "src/storage/pages.blood",
+        "    if p.len() <= MIN_PAGE_SIZE || page_txn(p) <= s.sure { ",
+        "    if true { ",
+        "the system dropped",
+    ),
+    "written blocks trusted without a check": (
+        "src/storage/pages.blood",
+        "if p.len() <= MIN_PAGE_SIZE { seen_mark(m, number) } else { seen_clear(m, number) }",
+        "seen_mark(m, number)",
+        "the system dropped",
     ),
     "single flush however much was written": (
         "src/database/commit.blood",

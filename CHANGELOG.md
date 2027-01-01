@@ -21,3 +21,6 @@ version may change the API or the file format.
 
 - A power loss could destroy a database that had been opened again after a failed flush. Opening now
   makes sure that the commit it finds is on the disk, which takes a flush.
+- On a failing disk, long values and large pages of deferred commits could be read with wrong bytes in
+  them. That now fails with `Corrupt`.
+- Closing a handle that has stopped writing says so if deferred commits are lost.

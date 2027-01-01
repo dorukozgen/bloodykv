@@ -68,7 +68,8 @@ The full checksum is another matter: hashing 4 KiB takes about 400 ns, several
 times as long as searching the page. A page is hashed, and its layout checked,
 the first time it is read after the database was opened. A shared bitmap
 remembers which pages passed. `Options { verify_reads: .Always }` hashes every
-time instead.
+time instead. So do pages larger than 4 KiB and long values as long as their commit is
+not on the disk; the reason is [below](#when-things-fail).
 
 After the layout check, code that searches a page cannot leave its bounds,
 whatever the file contains. A damaged file produces `Error.Corrupt` with the page
@@ -184,8 +185,9 @@ tells apart once it is on the disk itself, and when a transaction is given up af
 wrote pages. So some commits flush twice even if they were asked not to:
 
 - the first durable one of a session;
-- one of a transaction that wrote ahead of its commit, or that follows one which was
-  given up after writing;
+- one of a transaction that wrote ahead of its commit, or that has the number of one
+  which was given up after writing. Making deferred commits durable takes no number, so
+  it does not change that;
 - one that starts the free-space log over, since that no longer says what it took;
 - one that wrote more than 1 MiB, together with the deferred commits before it. Opening
   the file reads all of that.
@@ -283,9 +285,18 @@ An error says what the caller may do next:
 A failed flush is final because the operating system may have dropped the pages it
 could not write and will report success the next time. Trying again would turn a
 reported failure into silent loss. Reopening does not trust the file either; see
-[above](#opening-a-file). Until then reads go on, but the system may put what is on the
-disk in place of what it could not write. What deferred commits wrote can then turn out
-to be `Corrupt`.
+[above](#opening-a-file).
+
+Until then reads go on. But the system may drop what it could not write from its memory,
+even before anyone hears of the failure, and show what the disk has instead. That only
+concerns what deferred commits wrote, and it is noticed: reading it fails with `Corrupt`.
+The system drops blocks of 4 KiB or more. If a page is no larger, its header goes with the
+rest and no longer answers to the reference. Anything larger is checked in full each time,
+until its commit is on the disk. What cannot be helped is a slice that was handed out
+before: its bytes may change.
+
+Closing a handle that has stopped writing fails with `Poisoned` if deferred commits are
+lost with it.
 
 ## Invariants
 
@@ -301,7 +312,7 @@ every step of random histories, and which `Database.verify` runs on demand.
 | 5 | A table has as many entries and long values as its record says. | `tree_census` |
 | 6 | Every page is in use exactly once, or known to be unreferenced, and never both. | `tx_verify` |
 | 7 | The free-space log replays to the allocator's state. | `space_load` |
-| 8 | No page that a needed snapshot can reach is ever written. | the allocator and crash tests |
+| 8 | No page that a needed snapshot can reach is ever written. | the reuse, allocator and crash tests |
 | 9 | The file opens at a committed state no older than the last promised one. | the crash tests |
 | 10 | What a newly opened database shows is on the disk. | the crash tests |
 
