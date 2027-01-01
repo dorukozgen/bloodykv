@@ -21,7 +21,6 @@ priv fn t_fail_at(at: u64, code: i32, seed: u64) -> bool needs { std.sys.Fs } fa
     let r = t_recorder(DiskFault { at, code })
     provide { std.sys.MemFs, RecordedFs(r) } {
         let ran = try t_fail_history(r, seed)
-        if ran is .Err(e) { let _ = dbg("call $at code $code seed $seed: $e") }
         assert ran.is_ok()
     }
     let hit = r.inner.with_mutex { mut log => log.failed }
@@ -78,7 +77,7 @@ priv fn t_fail_history(r: Recorder, seed: u64) needs { std.sys.Fs } fails { Erro
     let db = Database.open_with(DISK_PATH, options)?
     defer { let _ = try Database.close(move db) }
     let _ = db.verify()?
-    let found = t_which(db, durable, world, maybe)?
+    let found = t_which(db, durable, maybe)?
     // Everything works again.
     let tx = db.begin_write()?
     let changed = (try t_change(mut tx, mut found, mut rng, T_Shape { keys: 60, steps: 25, long_in: 6 })).is_ok()
@@ -114,29 +113,12 @@ priv fn t_fail_step(r: Recorder, db: Database, world: T_World, mut next: T_World
     }
 }
 
-/// Finds which of the allowed states a reopened database is in, and checks all of it.
-priv fn t_which(db: Database, durable: T_World, world: T_World, maybe: Option<T_World>) -> T_World needs { std.sys.Fs } fails { Error } {
-    let n = db.read { mut tx => t_shape_of(mut tx)? }?
-    let found = if n == t_lengths(durable) { durable.clone() } else if maybe is .Some(w) && n == t_lengths(w) { w.clone() } else { world.clone() }
-    assert maybe.is_some() || n == t_lengths(durable)
-    t_assert_world(db, found)?
-    found
-}
-
-priv fn t_lengths(w: T_World) -> Vec<u64> {
-    [match t { .Some(rows) => rows.len(), .None => 999999 } for t in w.tables]
-}
-
-priv fn t_shape_of(mut tx: ReadTx) -> Vec<u64> fails { Error } {
-    let out: Vec<u64> = []
-    for n in 0u64..3 {
-        let name = "t$n"
-        if tx.has_table(name)? {
-            let t = tx.open_table(name)?
-            out.push(tx.len(t)?)
-        } else { out.push(999999) }
-    }
-    out
+/// Finds which of the allowed states a reopened database is in. There has to be one.
+priv fn t_which(db: Database, durable: T_World, maybe: Option<T_World>) -> T_World needs { std.sys.Fs } fails { Error } {
+    if t_holds(db, durable)? { return durable.clone() }
+    if maybe is .Some(w) && t_holds(db, w)? { return w.clone() }
+    assert false
+    durable.clone()
 }
 
 priv fn t_fail_everywhere(seed: u64, code: i32) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {

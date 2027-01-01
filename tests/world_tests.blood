@@ -55,22 +55,30 @@ priv fn t_change(mut tx: WriteTx, mut w: T_World, mut rng: std.rand.Rng, shape: 
     }
 }
 
-/// Fails the test unless the database holds exactly what the reference says.
-priv fn t_assert_world(db: Database, w: T_World) needs { std.sys.Fs } fails { Error } {
+/// Whether the database holds exactly what the reference says.
+priv fn t_holds(db: Database, w: T_World) -> bool needs { std.sys.Fs } fails { Error } {
     db.read { mut tx =>
+        let same = true
         for n in 0u64..3 {
             let name = "t$n"
-            assert tx.has_table(name)? == w.tables[n].is_some()
+            if tx.has_table(name)? != w.tables[n].is_some() { same = false; break }
             if w.tables[n] is .Some(rows) {
                 let t = tx.open_table(name)?
-                assert tx.len(t)? == rows.len()
-                let r = tx.iter(t)?
-                for row in rows {
-                    let .Some(e) = r.next()? else { assert false; return }
-                    assert e.key.eq(row.key) && e.value.eq(row.value)
-                }
-                assert r.next()?.is_none()
+                if !t_same_rows(tx, t, rows)? { same = false; break }
             }
         }
+        same
     }?
 }
+
+priv fn t_same_rows(tx: ReadTx, t: Table, rows: [T_Row]) -> bool fails { Error } {
+    if tx.len(t)? != rows.len() { return false }
+    let r = tx.iter(t)?
+    for row in rows {
+        let .Some(e) = r.next()? else { return false }
+        if !e.key.eq(row.key) || !e.value.eq(row.value) { return false }
+    }
+    r.next()?.is_none()
+}
+
+priv fn t_assert_world(db: Database, w: T_World) needs { std.sys.Fs } fails { Error } { assert t_holds(db, w)? }
