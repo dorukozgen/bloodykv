@@ -1,0 +1,204 @@
+/// Building one node from the cells of others: splits, joins and evening out neighbours. Each
+/// function fills a blank page, so the nodes it reads stay as they were.
+namespace bloodykv
+
+/// A cell to insert: its slot, its whole key, and its payload in two parts.
+@derive(Copy)
+priv struct NewCell { at: u64, key: [u8], a: [u8], b: [u8] }
+
+/// The bytes a new cell takes, slot included, in a node whose prefix is `shared` bytes long.
+@inline
+priv fn cell_need(c: NewCell, shared: u64) -> u64 {
+    SLOT_SIZE + c.key.len() - shared + c.a.len() + c.b.len()
+}
+
+/// A reference as the payload of a branch cell.
+@inline
+priv fn ref_bytes(r: u64) -> [u8; 8] {
+    let b: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut b, 0, r)
+    b
+}
+
+/// Writes `c` if the node has a gap for it. The key must start with the node's prefix.
+@inline
+priv fn node_put_cell(mut p: [u8], c: NewCell) -> bool {
+    let size = c.a.len() + c.b.len()
+    let .Some(at) = node_open_cell(mut p, c.at, c.key[node_prefix_len(p)..], size) else { return false }
+    let mid = at + c.a.len()
+    let _ = std.slice.copy_bytes(mut p[at..mid], c.a)
+    let _ = std.slice.copy_bytes(mut p[mid..at + size], c.b)
+    true
+}
+
+/// The shortest key that is above `low` and not above `high`, where `low < high`.
+@inline
+priv fn separator(low: [u8], high: [u8]) -> [u8] from { high } {
+    high[..std.bytes.common_prefix_len(low, high) + 1]
+}
+
+// A node with a new cell put in place, whether or not the result fits a page. Cells are numbered
+// as they would be there, and the new key starts with the node's prefix.
+
+/// Cell `j`'s key past the prefix of `src`.
+priv fn merged_suffix(src: [u8], c: NewCell, j: u64) -> [u8] from { src, c } {
+    if j == c.at { return c.key[node_prefix_len(src)..] }
+    node_suffix(src, if j < c.at { j } else { j - 1 })
+}
+
+/// How many leading bytes the keys of cells `from..to` share.
+priv fn merged_shared(src: [u8], c: NewCell, from: u64, to: u64) -> u64 {
+    let have = node_prefix_len(src)
+    if to < from + 2 { return have }
+    have + std.bytes.common_prefix_len(merged_suffix(src, c, from), merged_suffix(src, c, to - 1))
+}
+
+/// Fills `out` with cells `from..to`.
+priv fn merged_fill(mut out: [u8], src: [u8], c: NewCell, from: u64, to: u64) {
+    let have = node_prefix(src)
+    let extra = merged_shared(src, c, from, to) - have.len()
+    let more = if extra == 0 { [] } else { merged_suffix(src, c, from)[..extra] }
+    node_begin(mut out, page_kind(src), page_level(src), have, more)
+    if from < c.at { node_append_cells(mut out, src, from, std.num.min(to, c.at)) }
+    if from <= c.at && c.at < to {
+        let _ = node_put_cell(mut out, NewCell { at: node_count(out), key: c.key, a: c.a, b: c.b })
+    }
+    let rest = std.num.max(from, c.at + 1)
+    if rest < to { node_append_cells(mut out, src, rest - 1, to - 1) }
+}
+
+/// The cell at which the two halves come closest to being equally full.
+priv fn merged_middle(src: [u8], c: NewCell) -> u64 {
+    let have = node_prefix_len(src)
+    let half = (node_used(src) - have + cell_need(c, have)) / 2
+    let left: u64 = 0
+    for j in 0..node_count(src) + 1 {
+        let size = if j == c.at { cell_need(c, have) } else {
+            SLOT_SIZE + node_cell_len(src, if j < c.at { j } else { j - 1 })
+        }
+        if left + size > half {
+            return if half - left <= left + size - half { j } else { j + 1 }
+        }
+        left += size
+    }
+    node_count(src)
+}
+
+// Two neighbouring nodes side by side. In a branch the separator comes down between them, as the
+// key of the right node's leftmost child.
+
+/// Cells taken from the two nodes in order: `left[la..lb]`, then `mid`, then `right[ra..rb]`.
+priv struct Joint { left: [u8], la: u64, lb: u64, mid: Option<NewCell>, right: [u8], ra: u64, rb: u64 }
+
+priv fn joint_first(j: Joint, mut out: std.bytes.Bytes) {
+    if j.la < j.lb { node_key_into(j.left, j.la, mut out) }
+    else if j.mid is .Some(m) { out.clear(); out.push_bytes(m.key) }
+    else { node_key_into(j.right, j.ra, mut out) }
+}
+
+priv fn joint_last(j: Joint, mut out: std.bytes.Bytes) {
+    if j.ra < j.rb { node_key_into(j.right, j.rb - 1, mut out) }
+    else if j.mid is .Some(m) { out.clear(); out.push_bytes(m.key) }
+    else { node_key_into(j.left, j.lb - 1, mut out) }
+}
+
+/// How many leading bytes all keys of a joint share. A lone cell gets no prefix.
+priv fn joint_shared(j: Joint, mut first: std.bytes.Bytes) -> u64 {
+    let n = (j.lb - j.la) + (j.rb - j.ra) + (if j.mid.is_some() { 1 } else { 0 })
+    joint_first(j, mut first)
+    if n < 2 { return 0 }
+    let last = std.bytes.Bytes.new()
+    joint_last(j, mut last)
+    std.bytes.common_prefix_len(first, last)
+}
+
+/// Whether a joint's cells fit one page. Bringing together keys that share less makes every suffix
+/// longer, so this weighs each cell as it would be there, not as it is now.
+priv fn joint_fits(j: Joint) -> bool {
+    let first = std.bytes.Bytes.new()
+    let shared = joint_shared(j, mut first)
+    let used = shared
+        + cells_used_with(j.left, j.la, j.lb, shared)
+        + cells_used_with(j.right, j.ra, j.rb, shared)
+        + (if j.mid is .Some(m) { cell_need(m, shared) } else { 0 })
+    used <= j.left.len() - PAGE_HEADER
+}
+
+/// What cells `from..to` take in a node whose prefix is `shared` bytes long.
+priv fn cells_used_with(p: [u8], from: u64, to: u64, shared: u64) -> u64 {
+    let have = node_prefix_len(p)
+    let used: u64 = 0
+    for i in from..to { used += SLOT_SIZE + have + node_cell_len(p, i) - shared }
+    used
+}
+
+/// Fills `out` with a joint's cells. There must be at least one, and they must fit.
+priv fn joint_fill(mut out: [u8], j: Joint) {
+    let first = std.bytes.Bytes.new()
+    let shared = joint_shared(j, mut first)
+    node_begin(mut out, page_kind(j.left), page_level(j.left), first.view_range(0, shared), [])
+    if j.la < j.lb { node_append_cells(mut out, j.left, j.la, j.lb) }
+    if j.mid is .Some(m) {
+        let _ = node_put_cell(mut out, NewCell { at: node_count(out), key: m.key, a: m.a, b: m.b })
+    }
+    if j.ra < j.rb { node_append_cells(mut out, j.right, j.ra, j.rb) }
+}
+
+/// What to do about two neighbours, one of which has become too empty.
+@derive(Copy, Eq, Show)
+priv enum Mend {
+    /// Put everything into one node.
+    Join
+    /// Move this many cells from the start of the right node to the left one.
+    FromRight { n: u64 }
+    /// Move this many cells from the end of the left node to the right one.
+    FromLeft { n: u64 }
+    /// Neither fits. A node that stays too empty wastes space and breaks nothing.
+    Leave
+}
+
+/// The cells of the left node after taking `n` from the right one. In a branch the separator comes
+/// down and the last cell taken goes up in its place.
+priv fn joint_from_right(left: [u8], mid: Option<NewCell>, right: [u8], n: u64) -> Joint from { left, mid, right } {
+    let rb = if mid.is_some() { n - 1 } else { n }
+    Joint { left, la: 0, lb: node_count(left), mid, right, ra: 0, rb }
+}
+
+/// The cells of the right node after taking `n` from the left one.
+priv fn joint_from_left(left: [u8], mid: Option<NewCell>, right: [u8], n: u64) -> Joint from { left, mid, right } {
+    let lb = node_count(left)
+    let la = if mid.is_some() { lb - n + 1 } else { lb - n }
+    Joint { left, la, lb, mid, right, ra: 0, rb: node_count(right) }
+}
+
+/// Decides how to mend two neighbours. `mid` is the separator between two branches, pointing at the
+/// right one's leftmost child, and `.None` between two leaves.
+priv fn mend_plan(left: [u8], mid: Option<NewCell>, right: [u8]) -> Mend {
+    let (nl, nr) = (node_count(left), node_count(right))
+    if joint_fits(Joint { left, la: 0, lb: nl, mid, right, ra: 0, rb: nr }) { return .Join }
+    if node_used(left) < node_used(right) {
+        let n = cells_to_move(right, node_used(left), true)
+        while n > 0 && !joint_fits(joint_from_right(left, mid, right, n)) { n /= 2 }
+        if n > 0 { .FromRight { n } } else { .Leave }
+    } else {
+        let n = cells_to_move(left, node_used(right), false)
+        while n > 0 && !joint_fits(joint_from_left(left, mid, right, n)) { n /= 2 }
+        if n > 0 { .FromLeft { n } } else { .Leave }
+    }
+}
+
+/// How many cells to move out of `from`, starting at its edge towards the neighbour, to make the
+/// two about equally full. At least one if it has two, and never all of them.
+priv fn cells_to_move(from: [u8], other_used: u64, from_start: bool) -> u64 {
+    let count = node_count(from)
+    let goal = (node_used(from) - other_used) / 2
+    let moved: u64 = 0
+    let n: u64 = 0
+    while n + 1 < count {
+        let size = SLOT_SIZE + node_cell_len(from, if from_start { n } else { count - 1 - n })
+        if n > 0 && moved + size > goal { break }
+        moved += size
+        n += 1
+    }
+    n
+}

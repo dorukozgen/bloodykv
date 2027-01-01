@@ -1,0 +1,374 @@
+/// Changing a B+Tree. Every page on the way to a change is first made the transaction's own, so
+/// the committed tree stays whole for the snapshots reading it.
+///
+/// Splits leave both halves at least a third full, except at the edge keys are being added to in
+/// order, where the full page is left full. A node that falls under a quarter is joined with a
+/// neighbour, or takes cells from it when they would not fit one page, or stays as it is when even
+/// that does not fit: keys brought together may share less and so take more room.
+namespace bloodykv
+
+/// Owns every node from the root to the leaf that covers `key`. Leaves the branches in `w.path`
+/// and answers the leaf's frame.
+priv fn tree_own_path(mut w: Work, mut t: Tree, key: [u8]) -> u64 fails { Error } {
+    w.path.clear()
+    let id = work_own(mut w, t.root, .None)?
+    t.root = ref_of_frame(id)
+    loop {
+        let p = w.frames.bufs[id].view_of()
+        let level = page_level(p)
+        if level == 0 { return id }
+        let child = branch_find(p, key)
+        let r = branch_child(p, child)
+        let below = work_own(mut w, r, .Some(level))?
+        if !ref_is_frame(r) { frame_set_child(mut w.frames, id, child, ref_of_frame(below)) }
+        w.path.push(Step { frame: id, child })
+        id = below
+    }
+}
+
+@inline
+priv fn frame_set_child(mut f: Frames, id: u64, child: u64, r: u64) {
+    branch_set_child(mut f.bufs[id].view_of_mut(), child, r)
+}
+
+/// Sets `key` to `value` and answers whether the key is new.
+priv fn tree_put(mut w: Work, mut t: Tree, key: [u8], value: [u8]) -> bool fails { Error } {
+    if t.root == NO_REF {
+        let leaf = frames_buffer(mut w.frames)
+        node_begin(mut leaf.view_of_mut(), KIND_LEAF, 0, [], [])
+        t.root = ref_of_frame(frames_put(mut w.frames, move leaf))
+    }
+    let leaf = tree_own_path(mut w, mut t, key)?
+    let spot = node_find(w.frames.bufs[leaf], key)
+    let inline = fits_inline(work_page_size(w), key.len(), value.len())
+    if spot.hit {
+        if inline && leaf_overwrite(mut w.frames.bufs[leaf].view_of_mut(), spot.at, value) { return false }
+        tree_drop_value(mut w, mut t, leaf, spot.at)?
+        node_remove_cell(mut w.frames.bufs[leaf].view_of_mut(), spot.at)
+    } else {
+        t.len += 1
+    }
+    if inline {
+        let tag: [u8; 2] = [(value.len() & 255).to_u8(), (value.len() >> 8).to_u8()]
+        tree_insert(mut w, mut t, leaf, NewCell { at: spot.at, key, a: tag, b: value })?
+    } else {
+        let body = long_body(mut w.frames, value)
+        t.longs += 1
+        tree_insert(mut w, mut t, leaf, NewCell { at: spot.at, key, a: body, b: [] })?
+    }
+    !spot.hit
+}
+
+/// Replaces an inline value by one of the same length, in place.
+@inline
+priv fn leaf_overwrite(mut p: [u8], i: u64, value: [u8]) -> bool {
+    let .Inline { at, len } = leaf_stored(p, i) else { return false }
+    if len != value.len() { return false }
+    let _ = std.slice.copy_bytes(mut p[at..at + len], value)
+    true
+}
+
+/// Puts a long value into a frame of its own and answers what its leaf cell holds.
+priv fn long_body(mut f: Frames, value: [u8]) -> [u8; 18] {
+    let buf: Vec<u8> = Vec.filled(overflow_pages(value.len(), f.page_size) * f.page_size, 0)
+    long_fill(mut buf.view_of_mut(), value)
+    let id = frames_put(mut f, move buf)
+    let body: [u8; 18] = [0; 18]
+    std.bytes.store_u16_le_slice(mut body, 0, TAG_LONG | LONG_BODY.to_u16())
+    std.bytes.store_u64_le_slice(mut body, VALUE_TAG, ref_of_frame(id))
+    std.bytes.store_u64_le_slice(mut body, VALUE_TAG + 8, value.len())
+    body
+}
+
+priv fn long_fill(mut p: [u8], value: [u8]) {
+    p[AT_KIND] = KIND_OVERFLOW
+    page_set_link(mut p, value.len())
+    let _ = std.slice.copy_bytes(mut p[PAGE_HEADER..PAGE_HEADER + value.len()], value)
+}
+
+/// Frees the pages of leaf cell `i`'s value, if it has any.
+priv fn tree_drop_value(mut w: Work, mut t: Tree, leaf: u64, i: u64) fails { Error } {
+    if leaf_stored(w.frames.bufs[leaf], i) is .Long { head, len } {
+        work_drop_long(mut w, head, len)?
+        t.longs -= 1
+    }
+}
+
+/// Puts a cell into a node this transaction owns: into the gap if it fits there, else after
+/// rebuilding the node, else by splitting it. The branches above must be in `w.path`.
+priv fn tree_insert(mut w: Work, mut t: Tree, id: u64, c: NewCell) fails { Error } {
+    let shared = std.bytes.common_prefix_len(c.key, node_prefix(w.frames.bufs[id]))
+    let inside = shared == node_prefix_len(w.frames.bufs[id])
+    if inside && node_put_cell(mut w.frames.bufs[id].view_of_mut(), c) { return }
+
+    let p = w.frames.bufs[id].view_of()
+    let count = node_count(p)
+    let keep = if inside && count > 0 { merged_shared(p, c, 0, count + 1) } else { shared }
+    if node_used_with(p, keep) + cell_need(c, keep) <= p.len() - PAGE_HEADER {
+        let fresh = frames_buffer(mut w.frames)
+        node_rebuild(mut fresh.view_of_mut(), w.frames.bufs[id], keep)
+        let _ = node_put_cell(mut fresh.view_of_mut(), c)
+        let old = std.mem.replace(mut w.frames.bufs[id], move fresh)
+        frames_recycle(mut w.frames, move old)
+        return
+    }
+    tree_split(mut w, mut t, id, c, !inside)?
+}
+
+/// Whether the node below `path` is the last of its level, or the first.
+priv fn path_at_edge(w: Work, last: bool) -> bool {
+    for step in w.path {
+        if step.child != (if last { node_count(w.frames.bufs[step.frame]) } else { 0 }) { return false }
+    }
+    true
+}
+
+/// Which cells stay left when a full node takes one more.
+priv fn split_point(w: Work, src: [u8], c: NewCell) -> u64 {
+    let count = node_count(src)
+    // Keys arriving in order fill a page and never come back to it, so leave it full.
+    let at = if c.at == count && path_at_edge(w, true) { count }
+        else if c.at == 0 && path_at_edge(w, false) { 1 }
+        else { merged_middle(src, c) }
+    // A branch gives one cell up to its parent, and keeps one on each side.
+    std.num.clamp(at, 1, if page_level(src) > 0 { count - 1 } else { count })
+}
+
+/// Splits the full node in `id` around the new cell `c` and tells the parent. `apart` says the new
+/// key does not start with the node's prefix; it then sorts outside everything in the node, and
+/// gets a node to itself rather than undoing the compression of the full one.
+priv fn tree_split(mut w: Work, mut t: Tree, id: u64, c: NewCell, apart: bool) fails { Error } {
+    let src = std.mem.take(mut w.frames.bufs[id])
+    let level = page_level(src)
+    let count = node_count(src)
+    let left = frames_buffer(mut w.frames)
+    let right = frames_buffer(mut w.frames)
+    let sep = std.bytes.Bytes.new()
+    if apart {
+        let child = if level > 0 { std.bytes.load_u64_le(c.a, 0) } else { NO_REF }
+        let alone = frames_buffer(mut w.frames)
+        node_begin(mut alone.view_of_mut(), page_kind(src), level, [], [])
+        let edge = std.bytes.Bytes.new()
+        node_key_into(src, if c.at == 0 { 0 } else { count - 1 }, mut edge)
+        if level > 0 {
+            sep.push_bytes(c.key)
+            page_set_link(mut alone.view_of_mut(), if c.at == 0 { page_link(src) } else { child })
+        } else {
+            let _ = node_put_cell(mut alone.view_of_mut(), NewCell { at: 0, key: c.key, a: c.a, b: c.b })
+            sep.push_bytes(if c.at == 0 { separator(c.key, edge) } else { separator(edge, c.key) })
+        }
+        if c.at == 0 {
+            if level > 0 { page_set_link(mut src.view_of_mut(), child) }
+            std.mem.swap(mut left, mut alone)
+            std.mem.swap(mut right, mut src)
+        } else {
+            std.mem.swap(mut left, mut src)
+            std.mem.swap(mut right, mut alone)
+        }
+        frames_recycle(mut w.frames, move alone)
+    } else {
+        let at = split_point(w, src, c)
+        merged_fill(mut left.view_of_mut(), src, c, 0, at)
+        page_set_link(mut left.view_of_mut(), page_link(src))
+        if level > 0 {
+            merged_fill(mut right.view_of_mut(), src, c, at + 1, count + 1)
+            let child = if at == c.at { std.bytes.load_u64_le(c.a, 0) }
+                else { branch_child(src, if at < c.at { at + 1 } else { at }) }
+            page_set_link(mut right.view_of_mut(), child)
+            sep.push_bytes(node_prefix(src))
+            sep.push_bytes(merged_suffix(src, c, at))
+        } else {
+            merged_fill(mut right.view_of_mut(), src, c, at, count + 1)
+            sep.push_bytes(node_prefix(src))
+            sep.push_bytes(separator(merged_suffix(src, c, at - 1), merged_suffix(src, c, at)))
+        }
+    }
+    frames_recycle(mut w.frames, move src)
+    w.frames.bufs[id] = left
+    let other = frames_put(mut w.frames, move right)
+    let link = ref_bytes(ref_of_frame(other))
+    if (try w.path.pop()) is .Ok(step) {
+        tree_insert(mut w, mut t, step.frame, NewCell { at: step.child, key: sep, a: link, b: [] })?
+    } else {
+        let root = frames_buffer(mut w.frames)
+        node_begin(mut root.view_of_mut(), KIND_BRANCH, level + 1, [], [])
+        page_set_link(mut root.view_of_mut(), ref_of_frame(id))
+        let _ = node_put_cell(mut root.view_of_mut(), NewCell { at: 0, key: sep, a: link, b: [] })
+        t.root = ref_of_frame(frames_put(mut w.frames, move root))
+    }
+}
+
+/// Removes `key` and answers whether it was there. Looking for a key that is not there changes
+/// nothing, not even which pages the transaction owns.
+priv fn tree_remove(mut w: Work, mut t: Tree, key: [u8]) -> bool fails { Error } {
+    if !tree_contains(w, t, key)? { return false }
+    let leaf = tree_own_path(mut w, mut t, key)?
+    let at = node_find(w.frames.bufs[leaf], key).at
+    tree_drop_value(mut w, mut t, leaf, at)?
+    node_remove_cell(mut w.frames.bufs[leaf].view_of_mut(), at)
+    t.len -= 1
+    tree_settle(mut w, mut t, leaf)?
+    true
+}
+
+/// Restores the fill of the node in `start` after it lost a cell, and of the branches above it.
+priv fn tree_settle(mut w: Work, mut t: Tree, start: u64) fails { Error } {
+    let id = start
+    loop {
+        let p = w.frames.bufs[id].view_of()
+        let count = node_count(p)
+        // A node with nothing in it and nothing below it has no place in the tree.
+        let hollow = count == 0 && page_link(p) == NO_REF
+        let .Ok(step) = (try w.path.pop()) else {
+            if hollow {
+                frames_drop(mut w.frames, id)
+                t.root = NO_REF
+            }
+            tree_lower_root(mut w, mut t)?
+            return
+        }
+        let parent = step.frame
+        let cells = node_count(w.frames.bufs[parent])
+        if hollow {
+            frames_drop(mut w.frames, id)
+            branch_drop_child(mut w.frames.bufs[parent].view_of_mut(), step.child)
+        } else if node_used(p) >= (p.len() - PAGE_HEADER) / 4 && count > 0 {
+            return
+        } else if cells > 0 && !tree_join(mut w, mut t, parent, step.child)? {
+            return
+        }
+        id = parent
+    }
+}
+
+/// Takes child `child` out of a branch, leaving a hollow node when it was the only one.
+priv fn branch_drop_child(mut p: [u8], child: u64) {
+    if child > 0 {
+        node_remove_cell(mut p, child - 1)
+    } else if node_count(p) == 0 {
+        page_set_link(mut p, NO_REF)
+    } else {
+        let next = branch_child(p, 1)
+        page_set_link(mut p, next)
+        node_remove_cell(mut p, 0)
+    }
+}
+
+/// Drops branches at the top that have a single child left.
+priv fn tree_lower_root(mut w: Work, mut t: Tree) fails { Error } {
+    while t.root != NO_REF {
+        let p = w.node(t.root)?
+        if page_level(p) == 0 || node_count(p) > 0 { return }
+        let only = page_link(p)
+        let old = t.root
+        work_drop_node(mut w, old)?
+        t.root = only
+    }
+}
+
+/// Mends child `child` of a branch, which has become too empty, with the help of a neighbour.
+/// Answers whether the two became one node, leaving the branch with a child less. The branch must
+/// have at least two children.
+priv fn tree_join(mut w: Work, mut t: Tree, parent: u64, child: u64) -> bool fails { Error } {
+    let at = if child > 0 { child - 1 } else { 0 }
+    let p = w.frames.bufs[parent].view_of()
+    let level = page_level(p)
+    let (lr, rr) = (branch_child(p, at), branch_child(p, at + 1))
+    let sep = std.bytes.Bytes.new()
+    node_key_into(p, at, mut sep)
+
+    // Decide before owning the neighbour, so a node that stays as it is costs no copy.
+    let down = ref_bytes(page_link(w.node(rr)?))
+    let mid: Option<NewCell> = if level > 1 { .Some(NewCell { at: 0, key: sep, a: down, b: [] }) } else { .None }
+    check_level(w.node(lr)?, lr, .Some(level))?
+    check_level(w.node(rr)?, rr, .Some(level))?
+    let plan = mend_plan(w.node(lr)?, mid, w.node(rr)?)
+    if plan is .Leave { return false }
+
+    let lid = work_own(mut w, lr, .Some(level))?
+    let rid = work_own(mut w, rr, .Some(level))?
+    let left = std.mem.take(mut w.frames.bufs[lid])
+    let right = std.mem.take(mut w.frames.bufs[rid])
+    let (nl, nr) = (node_count(left), node_count(right))
+    let out = frames_buffer(mut w.frames)
+    frame_set_child(mut w.frames, parent, at, ref_of_frame(lid))
+    node_remove_cell(mut w.frames.bufs[parent].view_of_mut(), at)
+
+    if plan is .Join {
+        joint_fill(mut out.view_of_mut(), Joint { left, la: 0, lb: nl, mid, right, ra: 0, rb: nr })
+        page_set_link(mut out.view_of_mut(), page_link(left))
+        frames_recycle(mut w.frames, move left)
+        w.frames.bufs[lid] = out
+        w.frames.bufs[rid] = right
+        frames_drop(mut w.frames, rid)
+        return true
+    }
+
+    // `out` becomes the left node and `other` the right; `next` is the separator between them.
+    let other = frames_buffer(mut w.frames)
+    let next = std.bytes.Bytes.new()
+    let branch = mid.is_some()
+    match plan {
+        .FromRight { n } => {
+            joint_fill(mut out.view_of_mut(), joint_from_right(left, mid, right, n))
+            joint_fill(mut other.view_of_mut(), Joint { left, la: 0, lb: 0, mid: .None, right, ra: n, rb: nr })
+            if branch {
+                page_set_link(mut other.view_of_mut(), branch_child(right, n))
+                node_key_into(right, n - 1, mut next)
+            }
+        }
+        .FromLeft { n } => {
+            let keep = nl - n
+            joint_fill(mut out.view_of_mut(), Joint { left, la: 0, lb: keep, mid: .None, right, ra: 0, rb: 0 })
+            joint_fill(mut other.view_of_mut(), joint_from_left(left, mid, right, n))
+            if branch {
+                page_set_link(mut other.view_of_mut(), branch_child(left, keep + 1))
+                node_key_into(left, keep, mut next)
+            }
+        }
+        .Join | .Leave => ()
+    }
+    if branch {
+        page_set_link(mut out.view_of_mut(), page_link(left))
+    } else {
+        let low = std.bytes.Bytes.new()
+        let high = std.bytes.Bytes.new()
+        node_key_into(out, node_count(out) - 1, mut low)
+        node_key_into(other, 0, mut high)
+        next.push_bytes(separator(low, high))
+    }
+    frames_recycle(mut w.frames, move left)
+    frames_recycle(mut w.frames, move right)
+    w.frames.bufs[lid] = out
+    w.frames.bufs[rid] = other
+    let link = ref_bytes(ref_of_frame(rid))
+    tree_insert(mut w, mut t, parent, NewCell { at, key: next, a: link, b: [] })?
+    false
+}
+
+/// Lets go of every page of a tree and leaves it empty.
+priv fn tree_clear(mut w: Work, mut t: Tree) fails { Error } {
+    let old = t
+    t = tree_empty()
+    if old.root != NO_REF { tree_clear_node(mut w, old.root, .None, old.longs > 0)? }
+}
+
+/// A leaf is only read when it may hold long values: otherwise its parent already says all there
+/// is to know about it.
+priv fn tree_clear_node(mut w: Work, r: u64, above: Option<u8>, longs: bool) fails { Error } {
+    let p = w.node(r)?
+    check_level(p, r, above)?
+    let level = page_level(p)
+    let below: Vec<u64> = []
+    let values: Vec<(u64, u64)> = []
+    if level > 0 {
+        for i in 0..node_count(p) + 1 { below.push(branch_child(p, i)) }
+    } else if longs {
+        for i in 0..node_count(p) {
+            if leaf_stored(p, i) is .Long { head, len } { values.push((head, len)) }
+        }
+    }
+    for child in below { tree_clear_node(mut w, child, .Some(level), longs)? }
+    for (head, len) in values { work_drop_long(mut w, head, len)? }
+    work_drop_node(mut w, r)?
+}
