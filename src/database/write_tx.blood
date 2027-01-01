@@ -59,7 +59,7 @@ priv fn write_tx_new(move inner: Shared<Inner>, move pages: Pages, move writer: 
     let max_dirty = inner.with { i => i.options.max_dirty_bytes }
     WriteTx {
         inner,
-        work: Work { txn: live.txn + 1, base: pages, frames, space, claims, path: [] },
+        work: Work { txn: live.txn + 1, durable, base: pages, frames, space, claims, path: [] },
         live, catalog: live.catalog, tables: [], names: Map.new(), marks: [], next_mark: 0, id,
         slot, durable, settled, durable_pages, settled_pages, file_len, max_dirty, broken: .None,
     }

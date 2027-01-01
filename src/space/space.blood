@@ -15,6 +15,10 @@ priv struct Space {
     free: PageSet
     /// Pages some older snapshot may still reach, oldest batch first.
     pending: Vec<Retired>
+    /// The same for pages that only deferred commits ever saw, which neither meta slot describes.
+    young: Vec<Retired>
+    /// How many pages are in the two lists.
+    pending_pages: u64
     /// The log's pages, oldest first.
     chain: Vec<u64>
     /// How many pages the last checkpoint took.
@@ -30,6 +34,8 @@ priv struct Claims {
     returned: Vec<Run>
     /// Holding data this transaction replaced or removed.
     retired: Vec<Run>
+    /// The same, for data written after the newest durable commit.
+    young: Vec<Run>
     /// Taken by this transaction and no longer part of its trees, but a savepoint may bring them
     /// back. They are returned when the transaction commits.
     parked: Vec<Run>
@@ -41,14 +47,15 @@ priv struct Claims {
 
 /// How long each list of claims was at some point.
 @derive(Copy)
-priv struct ClaimMark { taken: u64, retired: u64, parked: u64 }
+priv struct ClaimMark { taken: u64, retired: u64, young: u64, parked: u64 }
 
-priv const NO_MARK: ClaimMark = ClaimMark { taken: 0, retired: 0, parked: 0 }
+priv const NO_MARK: ClaimMark = ClaimMark { taken: 0, retired: 0, young: 0, parked: 0 }
 
 /// The allocator's side of a commit, applied only once the commit is known to have landed.
 priv struct SpacePlan {
     page_count: u64
     retired: Vec<Run>
+    young: Vec<Run>
     chain: Vec<u64>
     base_pages: u64
     tail: std.bytes.Bytes
@@ -60,12 +67,15 @@ priv struct SpacePlan {
 priv fn space_new() -> Space {
     let tail = std.bytes.Bytes.new()
     log_push(mut tail, OP_BASE, 0, FIRST_PAGE)
-    Space { page_count: FIRST_PAGE, free: pageset_new(), pending: [], chain: [], base_pages: 0, tail }
+    Space {
+        page_count: FIRST_PAGE, free: pageset_new(), pending: [], young: [], pending_pages: 0,
+        chain: [], base_pages: 0, tail,
+    }
 }
 
 priv fn claims_new(space: Space) -> Claims {
     Claims {
-        taken: [], returned: [], retired: [], parked: [],
+        taken: [], returned: [], retired: [], young: [], parked: [],
         old_page_count: space.page_count, held: false, floor: NO_MARK,
     }
 }
@@ -106,9 +116,15 @@ priv fn space_return(mut s: Space, mut c: Claims, start: u64, n: u64) fails { Er
 @inline
 priv fn claims_retire(mut c: Claims, start: u64, n: u64) { runs_push_from(mut c.retired, c.floor.retired, start, n) }
 
+/// The same for pages written after the newest durable commit.
+@inline
+priv fn claims_retire_young(mut c: Claims, start: u64, n: u64) { runs_push_from(mut c.young, c.floor.young, start, n) }
+
 /// Notes where the claims stand, for [[space_rewind]] to go back to.
 priv fn claims_mark(mut c: Claims) -> ClaimMark {
-    c.floor = ClaimMark { taken: c.taken.len(), retired: c.retired.len(), parked: c.parked.len() }
+    c.floor = ClaimMark {
+        taken: c.taken.len(), retired: c.retired.len(), young: c.young.len(), parked: c.parked.len(),
+    }
     c.held = true
     c.floor
 }
@@ -122,6 +138,7 @@ priv fn space_rewind(mut s: Space, mut c: Claims, mark: ClaimMark) fails { Error
         if !pageset_add(mut s.free, run) { fail corrupt(run.start, .Space) }
     }
     c.retired.truncate(mark.retired)
+    c.young.truncate(mark.young)
     c.parked.truncate(mark.parked)
     c.floor = mark
 }
@@ -169,22 +186,48 @@ priv fn space_abandon(mut s: Space, move c: Claims) fails { Error } {
     s.page_count = c.old_page_count
 }
 
-/// Frees every batch retired by a transaction up to `horizon`.
+/// How many batches of young pages behind the first that has to wait are looked at each time.
+priv const YOUNG_LOOK: u64 = 64
+
+/// Frees every batch of retired pages that no needed snapshot has. Needed are the snapshots in
+/// both meta slots, either of which a crash may make current again, and every one being read.
 ///
-/// A page retired by transaction T is reachable from snapshots older than T and no others, so it
-/// is free once every snapshot that is still needed is at least T: the ones being read, and the
-/// one in each meta slot, either of which a crash may make current again.
-priv fn space_reclaim(mut s: Space, horizon: u64) fails { Error } {
-    if s.pending.is_empty() || s.pending[0].txn > horizon { return }
-    let batches = std.mem.take(mut s.pending)
-    for batch in move batches {
-        if batch.txn > horizon {
-            s.pending.push(batch)
-        } else {
-            for run in batch.runs {
-                if !pageset_add(mut s.free, run) { fail corrupt(run.start, .Space) }
-            }
+/// The pages a transaction T retired are part of snapshots from `from` up to T - 1 and of no others.
+/// For those that were on disk before, `from` is 0: the batch is free once every needed snapshot is
+/// at least T. Pages that only deferred commits saw are younger than both slots, so that just the
+/// readers in between can hold them.
+priv fn space_reclaim(mut s: Space, needed: [u64]) fails { Error } {
+    let oldest = std.u64.MAX
+    for at in needed { oldest = std.num.min(oldest, at) }
+    if !s.pending.is_empty() && s.pending[0].txn <= oldest {
+        let batches = std.mem.take(mut s.pending)
+        for batch in move batches {
+            if batch.txn > oldest { s.pending.push(batch) } else { space_free_batch(mut s, batch)? }
         }
+    }
+    if s.young.is_empty() { return }
+    // Behind a reader that stays, batches pile up. Looking at a few each time is enough to keep up.
+    let batches = std.mem.take(mut s.young)
+    let kept: u64 = 0
+    for batch in move batches {
+        if kept >= YOUNG_LOOK || batch_is_needed(batch, needed) {
+            kept += 1
+            s.young.push(batch)
+        } else {
+            space_free_batch(mut s, batch)?
+        }
+    }
+}
+
+priv fn batch_is_needed(batch: Retired, needed: [u64]) -> bool {
+    for at in needed { if batch.from <= at && at < batch.txn { return true } }
+    false
+}
+
+priv fn space_free_batch(mut s: Space, batch: Retired) fails { Error } {
+    for run in batch.runs {
+        if !pageset_add(mut s.free, run) { fail corrupt(run.start, .Space) }
+        s.pending_pages -= run.len
     }
 }
 
@@ -206,7 +249,7 @@ priv fn space_plan(mut s: Space, mut c: Claims, txn: u64, page_size: u64, tail_r
     if restart {
         for r in s.chain { claims_retire(mut c, ref_number(r), 1) }
     }
-    if !runs_normalize(mut c.retired) { fail corrupt(0, .Space) }
+    if !runs_normalize(mut c.retired) || !runs_normalize(mut c.young) { fail corrupt(0, .Space) }
 
     // Taking a page for the log adds to the log, so ask again until what is left fits the tail.
     let fresh: Vec<u64> = []
@@ -217,12 +260,13 @@ priv fn space_plan(mut s: Space, mut c: Claims, txn: u64, page_size: u64, tail_r
         stream.clear()
         if restart {
             log_push(mut stream, OP_BASE, txn, page_count)
-            log_push_runs(mut stream, OP_FREE, space_unreferenced(s, c.retired, page_count)?)
+            log_push_runs(mut stream, OP_FREE, space_unreferenced(s, c, page_count)?)
         } else {
             stream.push_bytes(s.tail.view_of())
             log_push(mut stream, OP_TXN, txn, page_count)
             log_push_runs(mut stream, OP_ALLOC, claims_kept(c)?)
             log_push_runs(mut stream, OP_RETIRE, c.retired)
+            log_push_runs(mut stream, OP_RETIRE, c.young)
         }
         if stream.len() <= fresh.len() * body + tail_room { break }
         fresh.push(space_take(mut s, mut c, 1)?)
@@ -244,6 +288,7 @@ priv fn space_plan(mut s: Space, mut c: Claims, txn: u64, page_size: u64, tail_r
     SpacePlan {
         page_count,
         retired: std.mem.take(mut c.retired),
+        young: std.mem.take(mut c.young),
         base_pages: if restart { chain.len() } else { s.base_pages },
         chain,
         tail,
@@ -251,12 +296,15 @@ priv fn space_plan(mut s: Space, mut c: Claims, txn: u64, page_size: u64, tail_r
     }
 }
 
-/// Every page no part of the new snapshot refers to, whether or not an older one still does.
-priv fn space_unreferenced(s: Space, retired: [Run], page_count: u64) -> Vec<Run> fails { Error } {
+/// Every page no part of the newest snapshot refers to once `c` is committed, whether or not an
+/// older one still does.
+priv fn space_unreferenced(s: Space, c: Claims, page_count: u64) -> Vec<Run> fails { Error } {
     let all = pageset_runs(s.free)
     while all.len() > 0 && all[all.len() - 1].start >= page_count { all.truncate(all.len() - 1) }
     for batch in s.pending { for r in batch.runs { all.push(r) } }
-    for r in retired { all.push(r) }
+    for batch in s.young { for r in batch.runs { all.push(r) } }
+    for r in c.retired { all.push(r) }
+    for r in c.young { all.push(r) }
     if !runs_normalize(mut all) { fail corrupt(0, .Space) }
     all
 }
@@ -269,9 +317,10 @@ priv fn log_page_fill(mut p: [u8], entries: [u8], older: u64, number: u64, txn: 
     page_seal(mut p, number, txn)
 }
 
-/// Makes a plan the allocator's state, now that its commit has landed.
-priv fn space_apply(mut s: Space, move plan: SpacePlan, txn: u64) fails { Error } {
-    let SpacePlan { page_count, retired, chain, base_pages, tail, .. } = move plan
+/// Makes a plan the allocator's state, now that its commit has landed. `durable` is the newest
+/// durable commit before it.
+priv fn space_apply(mut s: Space, move plan: SpacePlan, txn: u64, durable: u64) fails { Error } {
+    let SpacePlan { page_count, retired, young, chain, base_pages, tail, .. } = move plan
     if !pageset_remove(mut s.free, Run { start: page_count, len: s.page_count - page_count }) {
         fail corrupt(page_count, .Space)
     }
@@ -279,15 +328,9 @@ priv fn space_apply(mut s: Space, move plan: SpacePlan, txn: u64) fails { Error 
     s.chain = chain
     s.base_pages = base_pages
     s.tail = tail
-    if !retired.is_empty() { s.pending.push(Retired { txn, runs: retired }) }
-}
-
-/// Rebuilds the allocator from a replayed log.
-priv fn space_from_replay(move r: Replay, move chain: Vec<u64>, base_pages: u64, move tail: std.bytes.Bytes) -> Space {
-    let Replay { free, late, page_count, .. } = move r
-    let pending: Vec<Retired> = []
-    for batch in move late { if !batch.runs.is_empty() { pending.push(batch) } }
-    Space { page_count, free, pending, chain, base_pages, tail }
+    s.pending_pages += runs_pages(retired) + runs_pages(young)
+    if !retired.is_empty() { s.pending.push(Retired { txn, from: 0, runs: retired }) }
+    if !young.is_empty() { s.young.push(Retired { txn, from: durable + 1, runs: young }) }
 }
 
 /// Reads the free-space log a commit record points at and rebuilds the allocator. `settled` is
@@ -317,5 +360,11 @@ priv fn space_load(file: [u8], m: Meta, settled: u64) -> Space fails { Error } {
     }
     // The log's own pages hold data, so the log must not call them free.
     for c in chain { if pageset_has(replay.free, ref_number(c)) { fail corrupt(ref_number(c), .Space) } }
-    space_from_replay(move replay, move chain, m.base_pages, m.tail.clone())
+    let pending = replay_pending(mut replay)
+    let pending_pages: u64 = 0
+    for batch in pending { pending_pages += runs_pages(batch.runs) }
+    Space {
+        page_count: replay.page_count, free: std.mem.replace(mut replay.free, move pageset_new()),
+        pending, young: [], pending_pages, chain, base_pages: m.base_pages, tail: m.tail.clone(),
+    }
 }

@@ -42,8 +42,8 @@ keep another from being read.
 
 **The protocol** (`tests/protocol_tests.blood`). A model of the commit protocol and of the rule for
 reusing pages, with a reader, deferred commits, transactions given up half way, and a crash at any
-point with every subset of unflushed writes. It is small enough to go through all of the 62,573
-states it can reach. Six ways of getting the protocol wrong are checked to be caught.
+point with every subset of unflushed writes. It is small enough to go through all of the 111,636
+states it can reach. Seven ways of getting the protocol wrong are checked to be caught.
 
 ## Power loss
 
@@ -84,13 +84,17 @@ a time, in a copy of the repository, and runs the tests that should object:
 | The commit record's checksum is not checked | power loss |
 | Pages reused one commit too early | power loss, when the newest record is lost too |
 | Pages reused while a reader needs them | the isolation test |
+| Pages of deferred commits reused while a reader needs them | the same test for deferred commits |
+| Pages on disk taken for pages only deferred commits had | power loss |
 | The file cut shorter than the older record says | power loss, when the newest record is lost too |
 | The checksum bits of references ignored | the lost write test |
 | Page checksums ignored | the flipped bit test |
 | Cells moved between nodes without checking that they fit | the tree tests |
 
-The third and the fourth got past the first version of the crash tests: no commit record in it was
-longer than a sector, so none was ever torn, and it never lost a record that had been flushed.
+Three of these got past the first version of the tests. No commit record in the crash tests was
+longer than a sector, so none was ever torn. None was ever lost after it had been flushed. And the
+test for readers of deferred commits ran on the in-memory file system, where a mapping is a copy that
+cannot change.
 
 ## What is not covered
 

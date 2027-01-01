@@ -20,8 +20,9 @@ priv const OP_BASE: u8 = 4
 /// The pages `a..a + b` were free at the base.
 priv const OP_FREE: u8 = 5
 
-/// Pages the commit of `txn` stopped using.
-priv struct Retired { txn: u64, runs: Vec<Run> }
+/// Pages the commit of `txn` stopped using. They are part of snapshots before it, but of none
+/// before `from`.
+priv struct Retired { txn: u64, from: u64, runs: Vec<Run> }
 
 priv fn log_push(mut out: std.bytes.Bytes, op: u8, a: u64, b: u64) {
     let room: [u8; 24] = [0; 24]
@@ -59,7 +60,7 @@ priv fn replay_entry(mut r: Replay, op: u8, a: u64, b: u64) -> bool {
         r.started = true
         r.txn = a
         r.page_count = b
-        if a > r.settled { r.late.push(Retired { txn: a, runs: [] }) }
+        if a > r.settled { r.late.push(Retired { txn: a, from: 0, runs: [] }) }
         return true
     }
     if !r.started { return false }
@@ -68,7 +69,7 @@ priv fn replay_entry(mut r: Replay, op: u8, a: u64, b: u64) -> bool {
         let old = r.page_count
         r.txn = a
         r.page_count = b
-        if a > r.settled { r.late.push(Retired { txn: a, runs: [] }) }
+        if a > r.settled { r.late.push(Retired { txn: a, from: 0, runs: [] }) }
         return if b >= old {
             pageset_add(mut r.free, Run { start: old, len: b - old })
         } else {
@@ -96,11 +97,24 @@ priv fn replay_stream(mut r: Replay, stream: [u8]) -> bool {
         if !replay_entry(mut r, op, a, b) { return false }
         at = end
     }
-    // What the older snapshot still needs is unreferenced, but not free yet.
-    for batch in r.late {
-        for run in batch.runs {
-            if !pageset_remove(mut r.free, run) { return false }
-        }
-    }
     r.started
+}
+
+/// Takes what the older snapshot may still need out of the free pages, and answers it, oldest batch
+/// first. A page can have been retired, taken and retired again by commits that were all deferred,
+/// so each page goes with the last commit that retired it, if it was not taken after that.
+priv fn replay_pending(mut r: Replay) -> Vec<Retired> {
+    let out: Vec<Retired> = []
+    for i in 0..r.late.len() {
+        let batch = r.late[r.late.len() - 1 - i]
+        let runs: Vec<Run> = []
+        for run in batch.runs {
+            for page in run.start..run.start + run.len {
+                if pageset_remove(mut r.free, Run { start: page, len: 1 }) { runs_push(mut runs, page, 1) }
+            }
+        }
+        if !runs.is_empty() { out.push(Retired { txn: batch.txn, from: 0, runs }) }
+    }
+    out.reverse()
+    out
 }

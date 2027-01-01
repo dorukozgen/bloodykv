@@ -64,9 +64,7 @@ priv const IDLE_LIMIT: u64 = 64
 priv struct SpaceUsage { free: u64, pending: u64, log: u64 }
 
 priv fn space_usage(s: Space) -> SpaceUsage {
-    let pending: u64 = 0
-    for batch in s.pending { pending += runs_pages(batch.runs) }
-    SpaceUsage { free: s.free.count, pending, log: s.chain.len() }
+    SpaceUsage { free: s.free.count, pending: s.pending_pages, log: s.chain.len() }
 }
 
 /// The oldest snapshot a read transaction is on.
@@ -122,8 +120,8 @@ priv struct WriteBegun {
     writer: Writer
     live: Snapshot
     id: u64
-    /// Pages retired up to this transaction are out of reach for everyone.
-    horizon: u64
+    /// The snapshots whose pages must stay as they are.
+    needed: Vec<u64>
 }
 
 priv fn state_begin_write(i: Inner, mut s: State) -> WriteBegun needs { std.sys.Fs } fails { Error } {
@@ -132,8 +130,11 @@ priv fn state_begin_write(i: Inner, mut s: State) -> WriteBegun needs { std.sys.
     match s.writer.take() {
         .Some(writer) => {
             s.next_tx += 1
-            let horizon = std.num.min(writer.settled, oldest_reading(s) ?? writer.settled)
-            WriteBegun { pages, writer, live: s.live, id: s.next_tx, horizon }
+            let needed: Vec<u64> = Vec.with_capacity(s.readings.len() + 2)
+            needed.push(writer.settled)
+            needed.push(writer.durable)
+            for r in s.readings { needed.push(r.txn) }
+            WriteBegun { pages, writer, live: s.live, id: s.next_tx, needed }
         }
         // Only a writer that never came back leaves nothing here.
         .None => {

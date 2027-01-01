@@ -25,8 +25,10 @@ priv enum Mistake {
     ForgetOlderSlot
     /// Pages are reused although a reader is on a snapshot that has them.
     ForgetReader
-    /// Pages retired by deferred commits are treated like those of durable ones.
+    /// Every page retired by a deferred commit is reused at once, whoever wrote it.
     ForgetDeferred
+    /// Pages no record ever saw are reused although a reader has seen them.
+    ForgetReaderOfDeferred
     /// The commit record overwrites the newest one.
     WrongSlot
 }
@@ -41,6 +43,8 @@ priv struct Disk {
     page_safe: [u8; 7]
     /// The commit that retired the page in each place; 0 while it is in use, 1 if it is free.
     retired: [u8; 7]
+    /// The oldest snapshot that can have the page, as far as the engine keeps track.
+    from: [u8; 7]
     /// The commit described by each meta slot; 0 if the slot does not check out.
     slot: [u8; 2]
     slot_safe: [u8; 2]
@@ -73,33 +77,40 @@ priv struct Protocol { mistake: Mistake }
 priv fn model_start() -> Disk {
     Disk {
         page: [1, 2, 0, 0, 0, 0, 0], page_safe: [1, 2, 0, 0, 0, 0, 0], retired: [0, 0, 1, 1, 1, 1, 1],
+        from: [0; 7],
         slot: [1, 2], slot_safe: [1, 2], place: [NOWHERE, 0, 1, NOWHERE, NOWHERE, NOWHERE, NOWHERE, NOWHERE],
         next_slot: 0, live: 2, durable: 2, settled: 1, promised: 2, reader: 0, phase: .Idle,
     }
 }
 
-/// The newest commit whose retired pages may be reused. The engine works it out in
-/// `state_begin_write`.
-priv fn model_horizon(m: Protocol, s: Disk) -> u8 {
-    let kept = match m.mistake {
-        .ForgetOlderSlot => s.durable
-        .ForgetDeferred => s.live - 1
-        _ => s.settled
-    }
-    if s.reader != 0 && s.reader < kept && m.mistake != .ForgetReader { s.reader } else { kept }
+/// Whether the page in place `p` may be overwritten: it is part of the snapshots from `from` up to
+/// the commit that retired it, and none of those may be needed. The engine decides this in
+/// `space_reclaim`.
+priv fn model_reusable(m: Protocol, s: Disk, p: u64) -> bool {
+    let (from, end) = (s.from[p], s.retired[p])
+    if end == 0 { return false }
+    if end == 1 { return true }
+    let young = from > 0
+    if m.mistake != .ForgetOlderSlot && model_has(s.settled, from, end) { return false }
+    if model_has(s.durable, from, end) { return false }
+    let ignored = m.mistake == .ForgetReader && !young || m.mistake == .ForgetReaderOfDeferred && young
+    ignored || !model_has(s.reader, from, end)
 }
+
+/// Whether snapshot `at`, if there is one, is among those from `from` up to `end`.
+priv fn model_has(at: u8, from: u8, end: u8) -> bool { at != 0 && from <= at && at < end }
 
 priv fn model_step(m: Protocol, s: Disk, a: Act) -> Option<Disk> {
     let n = s
     match a {
         .Write { deferred } => {
             if s.phase != .Idle || s.live == MODEL_COMMITS { return .None }
-            let horizon = model_horizon(m, s)
             let t = s.live + 1
             for p in 0..MODEL_PAGES {
-                if s.retired[p] != 0 && s.retired[p] <= horizon {
+                if model_reusable(m, s, p) {
                     n.page[p] = t
                     n.retired[p] = 0
+                    n.from[p] = 0
                     n.place[t.to_u64()] = p.to_u8()
                     n.phase = .Written { deferred }
                     return .Some(n)
@@ -116,7 +127,7 @@ priv fn model_step(m: Protocol, s: Disk, a: Act) -> Option<Disk> {
         }
         .Advance => match s.phase {
             .Idle => return .None
-            .Written { deferred: true } => model_publish(mut n)
+            .Written { deferred: true } => model_publish(m, mut n, s.durable)
             .Written { deferred: false } => {
                 if m.mistake != .NoBarrier { model_flush(mut n) }
                 n.phase = .Flushed
@@ -132,7 +143,7 @@ priv fn model_step(m: Protocol, s: Disk, a: Act) -> Option<Disk> {
                 n.settled = s.durable
                 n.durable = s.live + 1
                 n.promised = s.live + 1
-                model_publish(mut n)
+                model_publish(m, mut n, s.durable)
             }
         }
         .BeginRead => { if s.reader != 0 { return .None }; n.reader = s.live }
@@ -147,10 +158,16 @@ priv fn model_flush(mut n: Disk) {
     n.slot_safe = n.slot
 }
 
-/// The commit becomes the newest snapshot, and the page it no longer shares is retired.
-priv fn model_publish(mut n: Disk) {
+/// The commit becomes the newest snapshot, and the page it no longer shares is retired. A page
+/// written after `durable`, the newest durable commit until now, is in no snapshot a record on
+/// disk describes.
+priv fn model_publish(m: Protocol, mut n: Disk, durable: u8) {
     let t = n.live + 1
-    if t > 2 && n.place[t.to_u64() - 2] != NOWHERE { n.retired[n.place[t.to_u64() - 2].to_u64()] = t }
+    if t > 2 && n.place[t.to_u64() - 2] != NOWHERE {
+        let p = n.place[t.to_u64() - 2].to_u64()
+        n.retired[p] = t
+        n.from[p] = if n.page[p] > durable || m.mistake == .ForgetDeferred { durable + 1 } else { 0 }
+    }
     n.live = t
     n.phase = .Idle
 }
@@ -184,7 +201,7 @@ priv fn model_crash(s: Disk, kept: u8, slots: [u8; 2]) -> Option<Disk> {
     n.reader = 0
     n.phase = .Idle
     // The free-space log of the newest commit says where every page stands.
-    for p in 0..MODEL_PAGES { n.retired[p] = 1 }
+    for p in 0..MODEL_PAGES { n.retired[p] = 1; n.from[p] = 0 }
     for t in 1..8u64 {
         if t > newest.to_u64() { n.place[t] = NOWHERE }
         else if n.place[t] != NOWHERE {
@@ -262,9 +279,9 @@ test "the commit protocol is safe in every reachable state" {
 
 test "every mistake in the commit protocol is caught" {
     let caught: u64 = 0
-    for m in [Mistake.NoBarrier, .NoFlush, .ForgetOlderSlot, .ForgetReader, .ForgetDeferred, .WrongSlot] {
+    for m in [Mistake.NoBarrier, .NoFlush, .ForgetOlderSlot, .ForgetReader, .ForgetDeferred, .ForgetReaderOfDeferred, .WrongSlot] {
         assert model_run(m) is .Violated { .. }
         caught += 1
     }
-    assert caught == 6
+    assert caught == 7
 }

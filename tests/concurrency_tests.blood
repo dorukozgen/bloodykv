@@ -150,3 +150,61 @@ test "an old reader holds pages back, and only until it closes" {
         assert db.stats()?.pages <= steady + 4
     }
 }
+
+priv fn t_rewrite_deferred(db: Database, rounds: u64) needs { std.sys.Fs } fails { Error } {
+    for round in 0..rounds {
+        let tx = db.begin_write()?
+        let put = try {
+            let t = tx.ensure_table("t")?
+            for i in 0u64..50 { let _ = tx.insert(t, t_u64(i * 7919 % 2000), t_u64(round))? }
+        }
+        if put is .Err(e) { tx.rollback(); fail e }
+        let _ = tx.commit_with(.Deferred)?
+    }
+}
+
+test "deferred commits by themselves do not grow the file" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/a.bkv")?
+        defer { let _ = try Database.close(move db) }
+        t_rewrite_deferred(db, 50)?
+        let steady = db.stats()?
+        t_rewrite_deferred(db, 400)?
+        let after = db.stats()?
+        assert after.pages <= steady.pages + 4 && after.pending_pages <= steady.pending_pages + 4
+        db.sync()?
+        let _ = db.verify()?
+    }
+}
+
+/// Whether every entry a reader finds was written in round `round`.
+priv fn t_all_of_round(tx: ReadTx, t: Table, round: u64) -> bool fails { Error } {
+    let n: u64 = 0
+    let all = tx.iter(t)?
+    while all.next()? is .Some(e) {
+        if std.bytes.load_u64_be(e.value, 0) != round { return false }
+        n += 1
+    }
+    n == 50
+}
+
+// On the host, where a page that is reused too early changes under the reader's eyes.
+test "a reader keeps the snapshot of a deferred commit while more of them go on" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodykv")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = Database.open(dir.join("a.bkv"))?
+        defer { let _ = try Database.close(move db) }
+        t_rewrite_deferred(db, 10)?
+        let old = db.begin_read()?
+        defer ReadTx.close(move old)
+        let t = old.open_table("t")?
+        for _ in 0u64..10 {
+            t_rewrite_deferred(db, 7)?
+            assert t_all_of_round(old, t, 9)?
+        }
+        db.sync()?
+        t_rewrite_deferred(db, 7)?
+        assert t_all_of_round(old, t, 9)?
+    }
+}

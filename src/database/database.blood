@@ -78,9 +78,9 @@ priv fn begin_write_held(db: Database) -> WriteTx needs { std.sys.Fs } fails { E
         got
     }
     let b = match move begun { .Ok(b) => b, .Err(e) => fail e }
-    let WriteBegun { pages, writer, live, id, horizon } = move b
+    let WriteBegun { pages, writer, live, id, needed } = move b
     let tx = write_tx_new(db.inner.share(), move pages, move writer, live, id)
-    let reclaimed = try space_reclaim(mut tx.work.space, horizon)
+    let reclaimed = try space_reclaim(mut tx.work.space, needed)
     if reclaimed is .Err(e) {
         tx_end(move tx, true)
         fail e
