@@ -365,6 +365,10 @@ The write transaction. It sees its own changes at once; nobody else sees any of 
 commits, and then sees all of them. It must be ended with [`WriteTx.commit`](#writetxcommit) or
 [`WriteTx.rollback`](#writetxrollback): a program that forgets does not compile.
 
+A change that fails for another reason than a mistake in the call, such as a full disk, leaves the
+transaction half changed. From then on everything fails with the same error, a commit included, and
+all that is left to do is to end it.
+
 ```blood
 pub linear struct WriteTx
 ```
@@ -695,7 +699,7 @@ pub enum Error {
     UnsupportedFormat { version: u32, features: u32 }
     /// The file is damaged. `page` is the page that failed, or 0 for the file as a whole.
     Corrupt { page: u64, damage: Damage }
-    /// The disk or the quota is full. The transaction was rolled back, and the handle is as good
+    /// The disk or the quota is full. Nothing of the transaction is stored, and the handle is as good
     /// as before.
     DiskFull
     /// The operating system refused a file operation. Nothing was stored. After a failed `Sync`

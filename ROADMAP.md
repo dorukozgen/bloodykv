@@ -70,7 +70,11 @@ lose or damage data stops everything else.
 
 ## Phase 7: ecosystem
 
-- [ ] A C interface with opaque handles and explicit ownership, and bindings on top of it.
+- [x] A C interface with opaque handles and explicit ownership: [docs/c.md](docs/c.md). A C program
+      calls every function, rightly and wrongly, on several threads and under sanitizers.
+- [ ] Ranges for C that are as fast as the engine's. Each step looks for its place again today, and takes
+      about seven times as long.
+- [ ] Bindings for other languages on top of it.
 - [x] Continuous tests on arm64 and on macOS.
 - [ ] A page source for WebAssembly, where files cannot be mapped.
 

@@ -14,6 +14,7 @@ version may change the API or the file format.
 - Ranges and prefixes from both ends.
 - Verification, statistics and compact copies.
 - A command-line tool, a guide and examples.
+- A C interface, as a static or a shared library with a generated header.
 - A benchmark suite that runs the same workloads on LMDB, redb and SQLite.
 - File format version 1.
 
@@ -24,3 +25,6 @@ version may change the API or the file format.
 - On a failing disk, long values and large pages of deferred commits could be read with wrong bytes in
   them. That now fails with `Corrupt`.
 - Closing a handle that has stopped writing says so if deferred commits are lost.
+- A transaction could still be used after one of its changes had failed half way, as on a full disk. It then
+  reported damage that was not there, or stopped the program. Now everything but ending it fails with the error
+  of that change.

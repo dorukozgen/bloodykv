@@ -1,0 +1,30 @@
+/// `test.c` tests the rest, from the outside.
+namespace bkv
+
+test "every failure of the engine has a status" {
+    let io = bloodykv.IoOp.Write
+    let cases: Vec<(bloodykv.Error, i32)> = [
+        (.InvalidPageSize { found: 1 }, INVALID_PAGE_SIZE),
+        (.KeyTooLarge { len: 2, max: 1 }, KEY_TOO_LARGE),
+        (.ValueTooLarge { len: 2, max: 1 }, VALUE_TOO_LARGE),
+        (.InvalidTableName, INVALID_TABLE_NAME),
+        (.TableNotFound, TABLE_NOT_FOUND),
+        (.TableExists, TABLE_EXISTS),
+        (.StaleTable, INVALID_HANDLE),
+        (.WriterActive, WRITER_ACTIVE),
+        (.Locked, LOCKED),
+        (.NotFound, NO_DATABASE),
+        (.NotADatabase, NOT_A_DATABASE),
+        (.UnsupportedFormat { version: 2, features: 0 }, UNSUPPORTED_FORMAT),
+        (.Corrupt { page: 7, damage: .Checksum }, CORRUPT),
+        (.DiskFull, DISK_FULL),
+        (.Unsupported { op: io }, UNSUPPORTED),
+        (.CommitUnknown, COMMIT_UNKNOWN),
+        (.Poisoned, POISONED),
+        // The system's own numbers, except where a failed flush means more than that.
+        (.Io { op: io, code: std.os.EACCES }, -std.os.EACCES),
+        (.Io { op: io, code: 0 }, -std.os.EIO),
+        (.Io { op: .Sync, code: std.os.EIO }, SYNC_FAILED),
+    ]
+    for (error, status) in cases { assert status_of(error) == status }
+}

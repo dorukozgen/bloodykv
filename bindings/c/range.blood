@@ -1,0 +1,149 @@
+/// Walking over the entries of a table in the order of their keys.
+///
+/// The engine's ranges borrow from their transaction, so they cannot wait behind a handle for the next
+/// call. What waits there is the two keys that the rest of the entries are between. Each step looks for the
+/// entry next to one of them, and then puts that entry's key in its place. This takes longer than a step of
+/// an engine's range. In return a range does not care what its transaction does between two steps.
+namespace bkv
+
+/// For `bkv_range`: there is no end on this side.
+@export("BKV_UNBOUNDED") pub const UNBOUNDED: i32 = 0
+/// The entry with this key belongs to the range, if there is one.
+@export("BKV_INCLUDED") pub const INCLUDED: i32 = 1
+/// The entry with this key does not belong to the range.
+@export("BKV_EXCLUDED") pub const EXCLUDED: i32 = 2
+
+/// What is left of a range.
+priv struct OpenRange {
+    table: bloodykv.Table
+    from_kind: i32
+    from: Vec<u8>
+    to_kind: i32
+    to: Vec<u8>
+}
+
+priv fn bound(kind: i32, key: [u8]) -> bloodykv.Bound from { key } {
+    match kind {
+        INCLUDED => .Included { key }
+        EXCLUDED => .Excluded { key }
+        _ => .Unbounded
+    }
+}
+
+/// The entries from one key to another. The kind of each is `BKV_INCLUDED` or `BKV_EXCLUDED`, or
+/// `BKV_UNBOUNDED` where there is no key: pass NULL and 0 for it.
+@export("bkv_range")
+pub fn range(move table: Table, from_kind: i32, from: [u8], to_kind: i32, to: [u8], mut range: Range) -> i32 {
+    range = Range { tx: Tx { seat: 0, number: 0 }, number: 0 }
+    provide { System } {
+        try { range_new(table, from_kind, from, to_kind, to, mut range)?; OK } catch { Refused { status } => status, e => status_of(e) }
+    }
+}
+
+/// The entries whose keys start with `prefix`. If that is empty, these are all.
+@export("bkv_prefix")
+pub fn prefix(move table: Table, prefix: [u8], mut range: Range) -> i32 {
+    range = Range { tx: Tx { seat: 0, number: 0 }, number: 0 }
+    // The first key after them is the prefix with its last byte that can be raised, raised.
+    let after = prefix.to_vec()
+    while after.len() > 0 && after[after.len() - 1] == 255 { after.truncate(after.len() - 1) }
+    if after.len() > 0 { after[after.len() - 1] += 1 }
+    let to_kind = if after.is_empty() { UNBOUNDED } else { EXCLUDED }
+    provide { System } {
+        try { range_new(table, INCLUDED, prefix, to_kind, after, mut range)?; OK } catch { Refused { status } => status, e => status_of(e) }
+    }
+}
+
+priv fn range_new(
+    table: Table, from_kind: i32, from: [u8], to_kind: i32, to: [u8], mut range: Range,
+) needs { std.sys.Clock, std.sys.Fs } fails { Refused, bloodykv.Error } {
+    for kind in [from_kind, to_kind] {
+        if kind != UNBOUNDED && kind != INCLUDED && kind != EXCLUDED { fail Refused { status: INVALID_ARGUMENT } }
+    }
+    with_tx(table.tx) { mut o =>
+        let t = tx_table(o, table)?
+        // Fails if the table is gone.
+        let _ = if o.write.is_empty() { o.read[0].len(t)? } else { o.write[0].len(t)? }
+        o.newest_range += 1
+        o.ranges.insert(o.newest_range, OpenRange {
+            table: t,
+            from_kind, from: if from_kind == UNBOUNDED { [] } else { from.to_vec() },
+            to_kind, to: if to_kind == UNBOUNDED { [] } else { to.to_vec() },
+        })
+        range = Range { tx: table.tx, number: o.newest_range }
+    }?
+}
+
+/// Takes the first entry out of the range and copies it into the buffers, and its lengths into `key_len`
+/// and `value_len`. If a buffer is too small, only the lengths are set, and the next call answers the same
+/// entry. When no entry is left, the answer is `BKV_NOT_FOUND`.
+///
+/// A write transaction may change between two calls. The range goes on with the entries there are then.
+@export("bkv_next")
+pub fn next(move range: Range, mut key_buffer: [u8], mut key_len: u64, mut value_buffer: [u8], mut value_len: u64) -> i32 {
+    provide { System } { range_answer(range, false, mut key_buffer, mut key_len, mut value_buffer, mut value_len) }
+}
+
+/// Like `bkv_next`, with the last entry of the range. Calls of the two can be mixed.
+@export("bkv_next_back")
+pub fn next_back(move range: Range, mut key_buffer: [u8], mut key_len: u64, mut value_buffer: [u8], mut value_len: u64) -> i32 {
+    provide { System } { range_answer(range, true, mut key_buffer, mut key_len, mut value_buffer, mut value_len) }
+}
+
+priv fn range_answer(
+    range: Range, back: bool,
+    mut key_buffer: [u8], mut key_len: u64, mut value_buffer: [u8], mut value_len: u64,
+) -> i32 needs { std.sys.Clock, std.sys.Fs } {
+    key_len = 0
+    value_len = 0
+    try {
+        with_tx(range.tx) { mut o =>
+            range_step(mut o, range.number, back, mut key_buffer, mut key_len, mut value_buffer, mut value_len)?
+        }?
+        OK
+    } catch { Refused { status } => status, e => status_of(e) }
+}
+
+priv fn range_step(
+    mut o: OpenTx, number: u64, back: bool,
+    mut key_buffer: [u8], mut key_len: u64, mut value_buffer: [u8], mut value_len: u64,
+) fails { Refused, bloodykv.Error } {
+    let .Some(r) = o.ranges.get_view(number) else { fail Refused { status: INVALID_HANDLE } }
+    let from = bound(r.from_kind, r.from)
+    let to = bound(r.to_kind, r.to)
+    let rest = if o.write.is_empty() { o.read[0].range(r.table, from, to)? } else { o.write[0].range(r.table, from, to)? }
+    let step = if back { rest.next_back()? } else { rest.next()? }
+    let .Some(e) = step else { fail Refused { status: NOT_FOUND } }
+    key_len = e.key.len()
+    value_len = e.value.len()
+    if key_len > key_buffer.len() || value_len > value_buffer.len() { fail Refused { status: BUFFER_TOO_SMALL } }
+    let _ = std.slice.copy_bytes(mut key_buffer, e.key)
+    let _ = std.slice.copy_bytes(mut value_buffer, e.value)
+
+    let key = key_buffer[..key_len]
+    let _ = o.ranges.modify(number) { mut r =>
+        if back {
+            r.to_kind = EXCLUDED
+            r.to.clear()
+            r.to.push_bytes(key)
+        } else {
+            r.from_kind = EXCLUDED
+            r.from.clear()
+            r.from.push_bytes(key)
+        }
+    }
+}
+
+/// Frees the memory of a range. It is freed with the transaction anyway, so this matters only where a long
+/// transaction has many ranges.
+@export("bkv_close_range")
+pub fn close_range(move range: Range) -> i32 {
+    provide { System } {
+        try {
+            with_tx(range.tx) { mut o =>
+                if o.ranges.remove(range.number).is_none() { fail Refused { status: INVALID_HANDLE } }
+            }?
+            OK
+        } catch { Refused { status } => status }
+    }
+}

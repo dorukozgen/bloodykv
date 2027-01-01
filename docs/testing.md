@@ -7,6 +7,7 @@ blood test --release                         # the optimized build
 python3 tests/mutants.py                     # do the tests notice a broken engine?
 python3 tests/format.py                      # does a reader that shares no code agree with the engine?
 python3 tests/kill.py                        # does a database survive programs that are killed?
+python3 tests/c.py                           # does the C interface do what it says, whatever a program does?
 ```
 
 Tests whose name ends in random histories take a seed. By default they run with seeds 0 to 7; a
@@ -35,7 +36,8 @@ backwards.
 **Failing disks** (`tests/fault_tests.blood`). Every write, resize and flush of a random history
 fails once, in a run of its own, with an I/O error and with a full disk. The error must tell the
 truth: whether the transaction is stored, whether the handle can go on, and what a reopened
-database holds.
+database holds. If a change fails half way, every call with its transaction has to fail with the same error, and
+the next transaction has to work.
 
 **Reusing pages** (`tests/reuse_tests.blood`). The test notes every page of every snapshot by walking its
 trees. During a random history with readers, savepoints and transactions that are given up, it looks at each
@@ -75,10 +77,22 @@ writes. It is small enough to go through all of the 1,083,466 states it can reac
 1,911,757 states, a flush fails or the program is stopped, and starts again on a system that kept running.
 Fifteen ways of getting the protocol wrong are checked to be caught.
 
-**Platforms and sanitizers.** CI runs the test suite, the reader in Python and the killed programs on Linux
-on x86-64 and arm64 and on macOS on arm64. On Linux on x86-64 it also tries more histories and the broken
-engines below, and runs the suite under the address and undefined behavior sanitizers, and the tests with
-threads under the thread sanitizer.
+**The C interface** (`bindings/c/test.c`). A C program calls every function, with the static and with the
+shared library. Ranges are compared with a sorted list, from both ends, for random bounds and prefixes, and also
+in a table with several levels. The program also makes the mistakes that programs in C make: it uses handles that
+are closed, made up or of another kind, ends transactions twice while other threads work, closes databases that
+are in use, passes NULL and buffers that are too small or overlap, and uses one transaction on several threads. It
+opens as many transactions as there can be. On Linux it also lets the disk be full, lets flushes fail, and refuses
+each piece of memory that an insert, a commit or a rollback asks for. Every time the answer has to be the right
+one, and what was open before has to go on working. At the end comes a storm: a million calls on four threads, in
+any order and with handles that may be good or not, after which every file has to be free again. The example in
+[c.md](c.md) is compiled, and has to print what it says there.
+
+**Platforms and sanitizers.** CI runs the test suite, the reader in Python, the killed programs and the C
+program on Linux on x86-64 and arm64 and on macOS on arm64. On Linux on x86-64 it also tries more histories and
+the broken engines below, and runs the suite under the address and undefined behavior sanitizers, the tests with
+threads under the thread sanitizer, and the C program under all three. The address sanitizer also finds memory that
+is not freed once everything is closed.
 
 ## Power loss
 
@@ -138,6 +152,17 @@ a time, in a copy of the repository, and runs the tests that should object:
 | The checksum bits of references ignored | the lost write test |
 | Page checksums ignored | the flipped bit test |
 | Cells moved between nodes without checking that they fit | the tree tests |
+| A half changed transaction used on | the tests with a change that fails half way |
+| C: handles of ended transactions accepted | the C program |
+| C: ended handles taken for ones in use | the C program |
+| C: transactions in use taken for ended ones | the C program |
+| C: a database closed under its write transaction | the C program |
+| C: a thread left waiting for itself | the C program |
+| C: calls with one database refusing each other | the C program |
+| C: places of transactions used only once | the C program |
+| C: values cut to the size of a buffer | the C program |
+| C: a range that goes past what did not fit | the C program |
+| C: a failed flush told like any other failure | the C program |
 
 Three of these got past the first version of the tests. No commit record in the crash tests was
 longer than a sector, so none was ever torn. None was ever lost after it had been flushed. And the

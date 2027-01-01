@@ -62,7 +62,7 @@ pub enum Error {
     UnsupportedFormat { version: u32, features: u32 }
     /// The file is damaged. `page` is the page that failed, or 0 for the file as a whole.
     Corrupt { page: u64, damage: Damage }
-    /// The disk or the quota is full. The transaction was rolled back, and the handle is as good
+    /// The disk or the quota is full. Nothing of the transaction is stored, and the handle is as good
     /// as before.
     DiskFull
     /// The operating system refused a file operation. Nothing was stored. After a failed `Sync`

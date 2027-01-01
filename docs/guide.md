@@ -144,7 +144,7 @@ transaction with a hundred changes takes about four times as long as one with a 
 
 | | |
 |---|---|
-| `DiskFull`, `Io` on a write | The transaction is rolled back. Make room and try again. |
+| `DiskFull`, `Io` on a write | The transaction is rolled back. Make room and try again. If it was a change that failed like this and not the commit, roll the transaction back yourself: everything else fails with the same error. |
 | `Io` on a flush, then `Poisoned` | The transaction is not stored, and the handle only reads. Deferred commits are lost, and reading them may fail with `Corrupt`. Reopen the database. |
 | `CommitUnknown` | The commit may or may not be stored. Reopen the database and look: what it shows then is stored. |
 | `Corrupt` | The file is damaged. `db.verify()` reads all of it; other tables may still be fine. |

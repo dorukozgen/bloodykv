@@ -16,6 +16,7 @@ studied for their designs; no code was taken from any of them.
 - [9. One writer, one process](#9-one-writer-one-process)
 - [10. No foreign code](#10-no-foreign-code)
 - [11. Opening a database writes to it](#11-opening-a-database-writes-to-it)
+- [12. A C interface of numbers and copies](#12-a-c-interface-of-numbers-and-copies)
 
 ## 1. Copy-on-write without a write-ahead log
 
@@ -205,3 +206,27 @@ databases: the next commit overwrote the only record that had reached the disk, 
 failed. Now the rule is simple: what a newly opened database shows is on the disk. It costs one flush
 for every opening: about 0.25 ms on the SSD used for the benchmarks, and up to 1 ms if the file was closed
 a moment ago, because closing cuts it to size and its new length then goes to the disk as well.
+
+## 12. A C interface of numbers and copies
+
+**Decision.** C programs get numbers that the library looks up, and never an address. Keys and values are
+copied into their buffers. Every function answers a status, and the one for success is 1.
+
+**Alternatives.**
+
+- Pointers into the mapped file, as LMDB returns them (`lmdb.h` `mdb_get`). They cost nothing, and are good until
+  the transaction ends or changes something.
+- Lending a slice to a function of the program while it runs. That costs no copy either. But the transaction is
+  in use meanwhile, so the program could not look something else up for an entry it is being shown. And
+  functions that are called back are the hardest part of using C from another language.
+- A range that stays where it is between two calls, like the engine's. It borrows from its transaction, and what
+  borrows cannot be kept for the next call (see [blood.md](blood.md)). So C's ranges remember the keys they are
+  between, and each step is a search.
+- 0 for success, as usual in C. But a call that breaks off, because a pointer is NULL or memory runs out, answers
+  0 in Blood, and nothing can be done about that. A commit that never happened would look like one that did.
+
+**Why.** The engine hands out slices of the file because the compiler sees to it that nobody keeps them too long.
+In C nobody does, and the price of a mistake would be a value that silently turns into another one. A copy stays
+what it is, and a number that leads nowhere is noticed. What remains to the program is to give the right sizes
+for its own buffers. This costs time, up to half as much again for a lookup and far more for a scan
+([c.md](c.md#good-to-know)). But integrity comes first here, and the interface needs no unsafe code this way.

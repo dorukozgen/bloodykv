@@ -4,6 +4,9 @@ target/
 __pycache__/
 /dist/
 *.o
+*.a
+*.so
+*.dylib
 *.ll
 *.profraw
 *.profdata

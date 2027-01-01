@@ -23,7 +23,8 @@ Linux 7.0 x86-64 with Clang 21.
 | Hashing | `std.hash.xxh64`: 10 GB/s here, 400 ns for 4 KiB | page checksums |
 | Testing | tests with seeds, in-memory file systems, layers that wrap a service | replacing the disk underneath the engine |
 | Model checking | the `verify` package | the commit protocol and the rule for reusing pages |
-| C ABI | `@export` with `--emit cdylib` and `staticlib`, and a generated header | not used yet |
+| C ABI | `@export` with `--emit cdylib` and `staticlib`, and a generated header | the [C interface](c.md) |
+| Handles for C | `std.hot` keeps values behind numbers, and notices numbers that are stale, made up or of another type | the same |
 
 ## What does not, and what follows from it
 
@@ -62,6 +63,20 @@ transaction as a parameter, is not affected.
 **Traits cannot do I/O.** Trait methods may not use services such as `Fs`. Reading pages
 from a mapping is not a service call, so `PageSource` can be a trait; with positional reads
 it could not.
+
+**What borrows cannot wait for the next call from C.** `std.hot` only keeps values that own all they consist
+of. Transactions do, ranges do not.
+
+**Numbers for handles run out.** There are 65,535 places for values behind numbers, and each of them serves
+1,048,575 values and no more. Together that is enough for 68 thousand million, which a server with 100,000
+transactions a second reaches in eight days. So the C interface uses the places of its transactions again and
+tells them apart by a number of its own.
+
+**A trap in a function for C answers 0**, or whatever 0 stands for. It ends the call and not the program, but
+skips every `defer`. What the call had taken out of `std.hot` is lost.
+
+**The address sanitizer does not work with a static library**, because constants are registered twice. It does
+with a shared one.
 
 **The profiler needs performance events.** `blood profile` cannot sample where
 `kernel.perf_event_paranoid` is above 2, and counts instructions only.

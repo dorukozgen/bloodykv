@@ -57,6 +57,9 @@ The [guide](docs/guide.md) covers the rest: explicit transactions, savepoints, d
 and what to watch out for. The [API reference](docs/api.md) lists every function and type, and
 [`examples/`](examples/) has complete programs.
 
+Programs in C, and in other languages that can call C, use a small library with
+[an interface of its own](docs/c.md).
+
 ## How fast it is
 
 Nanoseconds for each operation, with a million entries of 16 + 100 bytes that fit in memory; the median
@@ -94,7 +97,9 @@ blood lint
 python3 tests/mutants.py
 python3 tests/format.py
 python3 tests/kill.py
+python3 tests/c.py
 python3 tools/api.py                 # after changing something public
+python3 tools/header.py              # after changing the C interface
 ```
 
 - [ARCHITECTURE.md](ARCHITECTURE.md): how it works and why it is safe

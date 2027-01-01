@@ -50,6 +50,9 @@ trait is resolved at compile time and costs nothing at run time.
 Everything in `src/page`, `src/space` and `src/btree` is computation on bytes.
 It does no I/O and can be tested, and is, without a file.
 
+The [C interface](docs/c.md) in `bindings/c` is a package of its own on top of this, and uses
+nothing that is not open to every other program.
+
 ## Pages and references
 
 The file is an array of pages. A committed page never changes: a transaction
@@ -277,8 +280,8 @@ An error says what the caller may do next:
 | Error | The transaction | The handle |
 |---|---|---|
 | a mistake in the call, such as `KeyTooLarge` | goes on | as before |
-| `Corrupt` while changing something | can only be rolled back | as before |
-| `DiskFull`, or `Io` on a write | rolled back | as before |
+| `Corrupt`, `DiskFull` or `Io` while changing something | can only be ended: everything else fails with the same error | as before |
+| the same from a commit | rolled back | as before |
 | `Io` on a flush | rolled back | reads only, until reopened |
 | `CommitUnknown` | stored or not: reopening tells | reads only, until reopened |
 
