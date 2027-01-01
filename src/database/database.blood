@@ -2,8 +2,9 @@
 namespace bloodykv
 
 /// A handle to an open database. Handles may be shared with other tasks by reference or with
-/// [[Database.share]], and transactions keep the database open on their own, so handles and
-/// transactions can be closed in any order. Forgetting to close one does not compile.
+/// [[Database.share]]. Transactions keep the database open on their own, so a read transaction may
+/// outlive the handle it came from; a write transaction should end first, see [[Database.close]].
+/// Forgetting to close one does not compile.
 pub struct Database { priv inner: Shared<Inner> }
 
 /// Opens the database at `path`, creating it if there is none.
@@ -25,16 +26,21 @@ pub fn Database.open_with(path: str, options: Options) -> Database needs { std.s
 /// Another handle to the same database.
 pub fn Database.share(db: Database) -> Database { Database { inner: db.inner.share() } }
 
-/// Makes deferred commits durable and lets go of this handle. The file itself closes when the
-/// last handle and the last transaction are gone.
+/// Makes deferred commits durable and lets go of this handle, even if it fails. The file itself
+/// closes when the last handle and the last transaction are gone. Fails `Poisoned` if an earlier
+/// failure has made it impossible to keep the deferred commits.
+///
+/// Waits for a running write transaction to end. A task that closes the database while it holds one
+/// waits for itself: forever.
 pub fn Database.close(move db: Database) needs { std.sys.Fs } fails { Error } {
     let synced = try db.sync()
+    let lost = db.inner.with { i => i.state.with { mut s => s.live.txn > s.sure } }
     let Database { inner } = move db
     inner_release(move inner)
     match synced {
         .Ok(_) => ()
-        // A poisoned handle has nothing left to lose: what it committed durably is on disk.
-        .Err(.Poisoned) => ()
+        // The handle had stopped writing. Without deferred commits that is nothing new to anyone.
+        .Err(.Poisoned) => if lost { fail Error.Poisoned }
         .Err(e) => fail e
     }
 }
@@ -109,7 +115,8 @@ pub fn Database.write<R>(db: Database, body: (mut WriteTx) -> R from { body } fa
     out
 }
 
-/// Makes every deferred commit durable. Waits for a running write transaction to end.
+/// Makes every deferred commit durable. Waits for a running write transaction to end, even for one of
+/// the same task, which then waits forever.
 pub fn Database.sync(db: Database) needs { std.sys.Fs } fails { Error } {
     if !db.inner.with({ i => i.state.with { mut s => s.poisoned || behind(s) } }) { return }
     let tx = db.begin_write()?
