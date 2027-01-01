@@ -96,7 +96,9 @@ priv fn t_crash_everywhere(start: Vec<u8>, h: T_History, ops: [DiskOp], mut rng:
                     assert t_recover(worse, older, h, rng.next())? == older
                 }
             }
-            if depth > 0 && rng.below(150) == 0 && file.len() > 0 {
+            // A file whose creation is unfinished would be created again, which is the same as starting
+            // over.
+            if depth > 0 && rng.below(150) == 0 && !file.is_empty() && !is_unfinished(file) {
                 let again = T_History { first: version, worlds: [h.worlds[version - h.first].clone()] }
                 let more = t_record(file, mut again, mut rng, 4, T_Shape { keys: 40, steps: 10, long_in: 15 })?
                 crashes += t_crash_everywhere(file, again, more, mut rng, 1, depth - 1)?
