@@ -1,0 +1,270 @@
+/// The commit protocol and the rule for reusing pages, as a model small enough to visit every
+/// state it can reach: commits with and without flushing, a transaction given up half way, a
+/// reader that stays as long as it likes, and a crash between any two steps.
+///
+/// In the model commit `t` writes one page and keeps the page of commit `t - 1`, so that its
+/// snapshot is those two and it retires the page of commit `t - 2`. That is the least that has
+/// both of the things that make reuse delicate: pages shared between snapshots, and pages only
+/// older snapshots can reach.
+namespace bloodykv
+
+priv const MODEL_PAGES: u64 = 7
+priv const MODEL_COMMITS: u8 = 7
+/// No page, for commits that have not happened.
+priv const NOWHERE: u8 = 255
+
+/// Ways to get it wrong.
+@derive(Copy, Eq)
+priv enum Mistake {
+    None
+    /// The commit record is written without flushing the pages first.
+    NoBarrier
+    /// The commit is promised without flushing its record.
+    NoFlush
+    /// Pages are reused as soon as the newest durable commit does not need them.
+    ForgetOlderSlot
+    /// Pages are reused although a reader is on a snapshot that has them.
+    ForgetReader
+    /// Pages retired by deferred commits are treated like those of durable ones.
+    ForgetDeferred
+    /// The commit record overwrites the newest one.
+    WrongSlot
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Phase { Idle, Written { deferred: bool }, Flushed, Recorded }
+
+@derive(Copy, Eq, Hash)
+priv struct Disk {
+    /// Which commit's page each place in the file holds: as written, and as sure to survive.
+    page: [u8; 7]
+    page_safe: [u8; 7]
+    /// The commit that retired the page in each place; 0 while it is in use, 1 if it is free.
+    retired: [u8; 7]
+    /// The commit described by each meta slot; 0 if the slot does not check out.
+    slot: [u8; 2]
+    slot_safe: [u8; 2]
+    /// Where each commit put its page.
+    place: [u8; 8]
+    next_slot: u8
+    live: u8
+    durable: u8
+    settled: u8
+    promised: u8
+    reader: u8
+    phase: Phase
+}
+
+@derive(Copy)
+priv enum Act {
+    Write { deferred: bool }
+    GiveUp
+    Advance
+    BeginRead
+    EndRead
+    /// Power is lost. Bit `i` of `kept` says whether unflushed page `i` made it; the slots each
+    /// kept their old record, got the new one, or are torn.
+    Crash { kept: u8, slots: [u8; 2] }
+}
+
+@derive(Copy)
+priv struct Protocol { mistake: Mistake }
+
+priv fn model_start() -> Disk {
+    Disk {
+        page: [1, 2, 0, 0, 0, 0, 0], page_safe: [1, 2, 0, 0, 0, 0, 0], retired: [0, 0, 1, 1, 1, 1, 1],
+        slot: [1, 2], slot_safe: [1, 2], place: [NOWHERE, 0, 1, NOWHERE, NOWHERE, NOWHERE, NOWHERE, NOWHERE],
+        next_slot: 0, live: 2, durable: 2, settled: 1, promised: 2, reader: 0, phase: .Idle,
+    }
+}
+
+/// The newest commit whose retired pages may be reused. The engine works it out in
+/// `state_begin_write`.
+priv fn model_horizon(m: Protocol, s: Disk) -> u8 {
+    let kept = match m.mistake {
+        .ForgetOlderSlot => s.durable
+        .ForgetDeferred => s.live - 1
+        _ => s.settled
+    }
+    if s.reader != 0 && s.reader < kept && m.mistake != .ForgetReader { s.reader } else { kept }
+}
+
+priv fn model_step(m: Protocol, s: Disk, a: Act) -> Option<Disk> {
+    let n = s
+    match a {
+        .Write { deferred } => {
+            if s.phase != .Idle || s.live == MODEL_COMMITS { return .None }
+            let horizon = model_horizon(m, s)
+            let t = s.live + 1
+            for p in 0..MODEL_PAGES {
+                if s.retired[p] != 0 && s.retired[p] <= horizon {
+                    n.page[p] = t
+                    n.retired[p] = 0
+                    n.place[t.to_u64()] = p.to_u8()
+                    n.phase = .Written { deferred }
+                    return .Some(n)
+                }
+            }
+            return .None
+        }
+        .GiveUp => {
+            if !(s.phase is .Written { .. }) { return .None }
+            let t = (s.live + 1).to_u64()
+            n.retired[s.place[t].to_u64()] = 1
+            n.place[t] = NOWHERE
+            n.phase = .Idle
+        }
+        .Advance => match s.phase {
+            .Idle => return .None
+            .Written { deferred: true } => model_publish(mut n)
+            .Written { deferred: false } => {
+                if m.mistake != .NoBarrier { model_flush(mut n) }
+                n.phase = .Flushed
+            }
+            .Flushed => {
+                let at = if m.mistake == .WrongSlot { 1 - s.next_slot } else { s.next_slot }
+                n.slot[at.to_u64()] = s.live + 1
+                n.phase = .Recorded
+            }
+            .Recorded => {
+                if m.mistake != .NoFlush { model_flush(mut n) }
+                n.next_slot = 1 - s.next_slot
+                n.settled = s.durable
+                n.durable = s.live + 1
+                n.promised = s.live + 1
+                model_publish(mut n)
+            }
+        }
+        .BeginRead => { if s.reader != 0 { return .None }; n.reader = s.live }
+        .EndRead => { if s.reader == 0 { return .None }; n.reader = 0 }
+        .Crash { kept, slots } => return model_crash(s, kept, slots)
+    }
+    .Some(n)
+}
+
+priv fn model_flush(mut n: Disk) {
+    n.page_safe = n.page
+    n.slot_safe = n.slot
+}
+
+/// The commit becomes the newest snapshot, and the page it no longer shares is retired.
+priv fn model_publish(mut n: Disk) {
+    let t = n.live + 1
+    if t > 2 && n.place[t.to_u64() - 2] != NOWHERE { n.retired[n.place[t.to_u64() - 2].to_u64()] = t }
+    n.live = t
+    n.phase = .Idle
+}
+
+/// What is left after losing power, opened again.
+priv fn model_crash(s: Disk, kept: u8, slots: [u8; 2]) -> Option<Disk> {
+    let n = s
+    for p in 0..MODEL_PAGES {
+        let loose = s.page[p] != s.page_safe[p]
+        let keep = ((kept >> p.to_u8()) & 1) == 1
+        // One action for each outcome: a page that was flushed has nothing to choose.
+        if !loose && keep { return .None }
+        if loose && !keep { n.page[p] = s.page_safe[p] }
+    }
+    for i in 0u64..2 {
+        let legal = slots[i] == s.slot_safe[i] || (s.slot[i] != s.slot_safe[i] && (slots[i] == s.slot[i] || slots[i] == 0))
+        if !legal { return .None }
+        n.slot[i] = slots[i]
+    }
+    let (a, b) = (n.slot[0], n.slot[1])
+    let newest = if a > b { a } else { b }
+    let older = if a > b { b } else { a }
+    if newest == 0 { return .None }
+    n.page_safe = n.page
+    n.slot_safe = n.slot
+    n.next_slot = if a > b { 1 } else { 0 }
+    n.live = newest
+    n.durable = newest
+    n.promised = newest
+    n.settled = if older == 0 { newest } else { older }
+    n.reader = 0
+    n.phase = .Idle
+    // The free-space log of the newest commit says where every page stands.
+    for p in 0..MODEL_PAGES { n.retired[p] = 1 }
+    for t in 1..8u64 {
+        if t > newest.to_u64() { n.place[t] = NOWHERE }
+        else if n.place[t] != NOWHERE {
+            n.retired[n.place[t].to_u64()] = if t + 1 >= newest.to_u64() { 0 } else { t.to_u8() + 2 }
+        }
+    }
+    .Some(n)
+}
+
+/// Whether the two pages of commit `t` are where they should be, in the file as written and, if
+/// `surely`, whatever a crash does to it.
+priv fn model_whole(s: Disk, t: u8, surely: bool) -> bool {
+    for c in [t, t - 1] {
+        if c == 0 { continue }
+        let p = s.place[c.to_u64()]
+        if p == NOWHERE || s.page[p.to_u64()] != c || (surely && s.page_safe[p.to_u64()] != c) { return false }
+    }
+    true
+}
+
+impl verify.Model<Disk, Act> for Protocol {
+    fn init(_m: Self, mut out: Vec<Disk>) { out.push(model_start()) }
+
+    fn actions(_m: Self, s: Disk, mut out: Vec<Act>) {
+        out.push(.Write { deferred: false })
+        out.push(.Write { deferred: true })
+        out.push(.GiveUp)
+        out.push(.Advance)
+        out.push(.BeginRead)
+        out.push(.EndRead)
+        // Only what was not flushed has more than one outcome.
+        let loose: u8 = 0
+        for p in 0..MODEL_PAGES { if s.page[p] != s.page_safe[p] { loose |= 1 << p.to_u8() } }
+        for kept in 0u8..128 {
+            if (kept & ~loose) != 0 { continue }
+            for a in model_outcomes(s, 0) {
+                for b in model_outcomes(s, 1) { out.push(.Crash { kept, slots: [a, b] }) }
+            }
+        }
+    }
+
+    fn step(m: Self, s: Disk, a: Act) -> Option<Disk> { model_step(m, s, a) }
+
+    fn check(_m: Self, s: Disk, mut broken: Vec<verify.FailureId>) {
+        if s.reader != 0 && !model_whole(s, s.reader, false) { broken.push(model_broke("reader lost a page")) }
+        let certain: u8 = 0
+        for i in 0u64..2 {
+            // Every record the medium may hold describes a whole snapshot, the older one included.
+            for t in [s.slot_safe[i], s.slot[i]] {
+                if t != 0 && !model_whole(s, t, true) { broken.push(model_broke("a commit record leads to a missing page")) }
+            }
+            if s.slot[i] == s.slot_safe[i] && s.slot[i] > certain { certain = s.slot[i] }
+        }
+        if certain < s.promised { broken.push(model_broke("a promised commit can be lost")) }
+    }
+}
+
+/// What a meta slot may hold after a crash: its old record, the new one, or neither.
+priv fn model_outcomes(s: Disk, i: u64) -> Vec<u8> {
+    if s.slot[i] == s.slot_safe[i] { [s.slot[i]] } else { [s.slot_safe[i], s.slot[i], 0] }
+}
+
+priv fn model_broke(what: str) -> verify.FailureId { verify.FailureId.invariant(what, .Custom(what.clone())) }
+
+priv fn model_run(mistake: Mistake) -> verify.Proof<Act> {
+    let spec = verify.spec<Protocol, Disk, Act>(Protocol { mistake })
+    let found = spec.try_explore(.{ name: "protocol" })
+    found.verdict
+}
+
+test "the commit protocol is safe in every reachable state" {
+    let proof = model_run(.None)
+    assert proof is .Proved { stats: .Graph { states, edges, .. } } && states > 50000 && edges > states
+}
+
+test "every mistake in the commit protocol is caught" {
+    let caught: u64 = 0
+    for m in [Mistake.NoBarrier, .NoFlush, .ForgetOlderSlot, .ForgetReader, .ForgetDeferred, .WrongSlot] {
+        assert model_run(m) is .Violated { .. }
+        caught += 1
+    }
+    assert caught == 6
+}
