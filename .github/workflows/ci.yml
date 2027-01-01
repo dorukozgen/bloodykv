@@ -33,8 +33,12 @@ jobs:
             run: blood test
           - name: Tests, optimized build
             run: blood test --release
+          - name: Power loss and failing disks, more histories
+            run: blood test --release -k "power loss" -k "every disk operation" -k "savepoints match" --seeds 1000:60
           - name: Trees, more histories
             run: blood test --release -k "random edits" -k "the allocator" --seeds 1000:60
+          - name: Broken engines are noticed
+            run: python3 tests/mutants.py
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

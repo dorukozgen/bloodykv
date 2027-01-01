@@ -1,0 +1,105 @@
+"""Breaks the engine on purpose, one rule at a time, and checks that the tests notice.
+
+Usage: python3 tests/mutants.py [NAME...]
+
+Each mutant is a copy of the repository in a temporary directory with one piece of code replaced.
+A mutant that passes its tests means the tests have a gap, and makes this script fail.
+"""
+import concurrent.futures
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+# name: (file, code to replace, replacement, tests that must notice)
+MUTANTS = {
+    "no flush before the commit record": (
+        "src/database/commit.blood",
+        "let ordered = tx.inner.with { i => try file_barrier(i.file) }",
+        "let ordered: Result<(), Error> = .Ok(())",
+        "power loss",
+    ),
+    "no flush after the commit record": (
+        "src/database/commit.blood",
+        "            file_flush(i.file, i.traits)?\n",
+        "",
+        "power loss",
+    ),
+    "commit record checksum ignored": (
+        "src/storage/meta.blood",
+        "if meta_sum(page, slot) != std.bytes.load_u64_le(p, META_AT_CHECKSUM) { return .Damaged }",
+        "",
+        "power loss",
+    ),
+    "pages reused one commit too early": (
+        "src/database/state.blood",
+        "std.num.min(writer.settled, oldest_reading(s) ?? writer.settled)",
+        "std.num.min(writer.durable, oldest_reading(s) ?? writer.durable)",
+        "power loss",
+    ),
+    "pages reused under a reader": (
+        "src/database/state.blood",
+        "std.num.min(writer.settled, oldest_reading(s) ?? writer.settled)",
+        "writer.settled",
+        "a reader keeps its snapshot",
+    ),
+    "checksum bits of references ignored": (
+        "src/page/format.blood",
+        "(page_checksum(p) >> REF_TAG_SHIFT) == (r >> REF_TAG_SHIFT)",
+        "p.len() > 0 || r > 0",
+        "a write the disk lost",
+    ),
+    "page checksums ignored": (
+        "src/page/format.blood",
+        "page_answers_to(covered, r) && page_sum(covered, ref_number(r)) == page_checksum(covered)",
+        "page_answers_to(covered, r)",
+        "a flipped bit anywhere",
+    ),
+    "file cut shorter than the older record": (
+        "src/database/database.blood",
+        "std.num.max(w.durable_pages, w.settled_pages) * page_size",
+        "w.durable_pages * page_size",
+        "power loss",
+    ),
+    "cells borrowed without checking that they fit": (
+        "src/page/reshape.blood",
+        "while n > 0 && !joint_fits(joint_from_right(left, mid, right, n)) { n /= 2 }",
+        "",
+        "evening out nodes",
+    ),
+}
+
+
+def check(name: str, scratch: pathlib.Path) -> tuple[str, bool, str]:
+    file, old, new, tests = MUTANTS[name]
+    copy = scratch / "".join(c if c.isalnum() else "-" for c in name)
+    shutil.copytree(ROOT, copy, ignore=shutil.ignore_patterns(".git", ".blood", "bench-out*", "target", "benchmarks", "tools", "examples"))
+    workspace = copy / "workspace.blood"
+    workspace.write_text('Workspace { members: ["."], toolchain: "0.0.30" }\n', encoding="utf-8")
+    target = copy / file
+    source = target.read_text(encoding="utf-8")
+    if source.count(old) != 1:
+        return name, False, f"expected one match in {file}, found {source.count(old)}"
+    target.write_text(source.replace(old, new), encoding="utf-8")
+    run = subprocess.run(["blood", "test", "-k", tests], cwd=copy, capture_output=True, text=True, check=False)
+    output = run.stdout + run.stderr
+    if "refused=0" not in output:
+        return name, False, "the mutant does not compile:\n" + output[-2000:]
+    return name, run.returncode != 0, "not noticed by: " + tests
+
+
+def main() -> int:
+    names = sys.argv[1:] or list(MUTANTS)
+    survivors = 0
+    with tempfile.TemporaryDirectory(prefix="bloodykv-mutants-") as scratch:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            for name, caught, why in pool.map(lambda n: check(n, pathlib.Path(scratch)), names):
+                print(f"{'caught  ' if caught else 'SURVIVED'}  {name}" + ("" if caught else f"\n          {why}"))
+                survivors += not caught
+    return 1 if survivors else 0
+
+
+sys.exit(main())
