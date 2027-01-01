@@ -35,6 +35,11 @@ fails once, in a run of its own, with an I/O error and with a full disk. The err
 truth: whether the transaction is stored, whether the handle can go on, and what a reopened
 database holds.
 
+**Failed flushes** (`tests/crash_tests.blood`). Linux goes on showing what it could not write, and never
+writes it. So each disk operation of a short history fails once, the database is opened again as by a
+program that was started again, commits some more, and then loses power anywhere after the new start.
+What it showed when it was opened has to be there.
+
 **Damaged files** (`tests/corruption_tests.blood`). Bits flipped all over a file, pages replaced by
 what they held one commit earlier, as after a lost write, and files cut short. Each must be
 reported, with the right page, or be in a place that means nothing. Damage in one table must not
@@ -86,6 +91,7 @@ a time, in a copy of the repository, and runs the tests that should object:
 | Pages reused while a reader needs them | the isolation test |
 | Pages of deferred commits reused while a reader needs them | the same test for deferred commits |
 | Pages on disk taken for pages only deferred commits had | power loss |
+| The newest commit not written again when the database opens | power loss after a new start |
 | The file cut shorter than the older record says | power loss, when the newest record is lost too |
 | The checksum bits of references ignored | the lost write test |
 | Page checksums ignored | the flipped bit test |
@@ -95,6 +101,10 @@ Three of these got past the first version of the tests. No commit record in the 
 longer than a sector, so none was ever torn. None was ever lost after it had been flushed. And the
 test for readers of deferred commits ran on the in-memory file system, where a mapping is a copy that
 cannot change.
+
+One rule was missing from the engine itself. Every test stopped at a failed flush, and none went on with
+what it had left behind. The first that did lost databases
+([decision 11](decisions.md#11-opening-a-database-writes-to-it)).
 
 ## What is not covered
 

@@ -7,8 +7,12 @@ priv enum DiskOp {
     Write { at: u64, bytes: Vec<u8> }
     Resize { len: u64 }
     Flush
+    /// A flush that failed. `seed` decides which part of the writes before it got to the disk.
+    FlushFailed { seed: u64 }
     /// The engine told its caller that this version is durable.
     Promise { version: u64 }
+    /// The program was started again, on a system that kept running.
+    Restart
 }
 
 /// Which operations to fail, counted from 1 over writes, resizes and flushes alike; 0 for none.
@@ -65,7 +69,11 @@ priv layer RecordedFs(r: Recorder): std.sys.Fs needs { std.sys.Fs } {
         std.sys.Fs.truncate(fd, len)?
     }
     fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
-        if t_trip(r) is .Some(code) { fail std.sys.io_of(code, "") }
+        if t_trip(r) is .Some(code) {
+            let seed = r.inner.with_mutex { mut log => log.calls }
+            t_note(r, .FlushFailed { seed })
+            fail std.sys.io_of(code, "")
+        }
         t_note(r, .Flush)
         std.sys.Fs.sync(fd, how)?
     }
@@ -97,18 +105,31 @@ priv fn t_advance(mut p: Platter, op: DiskOp) {
             }
             p.loose.clear()
         }
+        // Linux takes pages it could not write for written. Programs go on seeing them, the next
+        // flush succeeds, and the disk never gets them. A file's length does not go that way: when
+        // it cannot be stored, the whole file system stops.
+        .FlushFailed { seed } => {
+            let rng = std.rand.seeded(seed)
+            let keep = rng.below(9)
+            p.safe = t_after_loss(p, mut rng, keep, 8)
+            p.loose.clear()
+        }
         .Promise { version } => p.promised = version
+        .Restart => ()
         _ => p.loose.push(op.clone())
     }
 }
 
 /// One file a crash at this moment could leave. `keep` of 0 loses everything loose, 8 keeps all of
 /// it, and anything between keeps each sector with that many chances in 8.
-priv fn t_crash(p: Platter, mut rng: std.rand.Rng, keep: u64) -> Vec<u8> {
+priv fn t_crash(p: Platter, mut rng: std.rand.Rng, keep: u64) -> Vec<u8> { t_after_loss(p, mut rng, keep, keep) }
+
+/// [[t_crash]] with chances of its own for changes to the file's length.
+priv fn t_after_loss(p: Platter, mut rng: std.rand.Rng, keep: u64, keep_len: u64) -> Vec<u8> {
     let file = p.safe.clone()
     for op in p.loose {
         match op {
-            .Resize { len } => if rng.below(8) < keep { t_resize(mut file, len) }
+            .Resize { len } => if rng.below(8) < keep_len { t_resize(mut file, len) }
             .Write { at, bytes } => {
                 let from: u64 = 0
                 while from < bytes.len() {

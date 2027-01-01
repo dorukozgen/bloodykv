@@ -15,3 +15,8 @@ version may change the API or the file format.
 - A command-line tool, a guide and examples.
 - A benchmark suite that runs the same workloads on LMDB, redb and SQLite.
 - File format version 1.
+
+### Fixed
+
+- A power loss could destroy a database that had been opened again after a failed flush. Opening now
+  makes sure that the commit it finds is on the disk, which takes a flush.

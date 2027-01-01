@@ -10,10 +10,8 @@ priv fn open_file(path: str, how: std.sys.OpenHow, options: Options) -> Database
         if open_needs_create(file, options)? {
             file_write(file, 0, blank_image(options.page_size))?
             file_resize(file, META_SLOTS * options.page_size)?
-            file_flush(file, file_traits(file))?
-            file_sync_parent(path)?
         }
-        recover(file, options)?
+        recover(file, path, options)?
     }
     match move opened {
         .Ok(opened) => {
@@ -88,10 +86,14 @@ priv fn is_part_of(file: [u8], blank: [u8]) -> bool {
 
 /// Finds the newest commit that checks out and rebuilds the state after it. The work depends on
 /// the length of the free-space log, which checkpoints bound, and not on the size of the data.
-priv fn recover(file: std.os.Fd, options: Options) -> Opened needs { std.sys.Fs } fails { Error } {
+priv fn recover(file: std.os.Fd, path: str, options: Options) -> Opened needs { std.sys.Fs } fails { Error } {
     let file_len = file_size(file)?
     let map = file_map(file)?
-    let found = try recover_from(map.view_of(), file_len)
+    let found = try {
+        let (r, space) = recover_from(map.view_of(), file_len)?
+        settle(file, path, r)?
+        (r, space)
+    }
     let (r, space) = match move found {
         .Ok(v) => v
         .Err(e) => { unmap(move map); fail e }
@@ -125,6 +127,22 @@ priv fn recover_from(file: [u8], file_len: u64) -> (Recovered, Space) fails { Er
     if r.meta.catalog != NO_REF && !ref_in_file(r.meta.catalog, r.meta.page_count) { fail corrupt(0, .Meta) }
     let space = space_load(file, r.meta, r.settled)?
     (r, space)
+}
+
+/// Makes sure that the commit the file opens at is on the disk, before anyone relies on it and before
+/// the other commit record, which would be the way back, is overwritten.
+///
+/// What a file shows comes from the system's memory. Whoever made the commit may have been stopped
+/// before its flush returned, or the flush failed. Linux then takes the pages it could not write for
+/// written: it goes on showing them, until it needs the memory, and the next flush succeeds without
+/// them. So it takes more than a flush. The record is written again as it was read, which gives the
+/// very same bytes and cannot hurt one that is there already. What it leads to had been flushed
+/// before it was written for the first time.
+priv fn settle(file: std.os.Fd, path: str, r: Recovered) needs { std.sys.Fs } fails { Error } {
+    file_write(file, r.slot * r.meta.page_size, meta_encode(r.meta, r.slot))?
+    file_flush(file, file_traits(file))?
+    // If nothing was ever committed to the file, its name may be just as new.
+    if r.meta.txn < META_SLOTS { file_sync_parent(path)? }
 }
 
 /// Room for twice the pages there are, so a growing database does not start over often.

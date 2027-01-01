@@ -70,7 +70,8 @@ pub enum Error {
     Io { op: IoOp, code: i32 }
     /// The platform cannot do what the engine needs, such as mapping a file.
     Unsupported { op: IoOp }
-    /// The commit record may or may not have reached the disk. Reopen the database to find out.
+    /// The commit record may or may not have reached the disk. Reopen the database to find out: what
+    /// it shows then is on the disk.
     CommitUnknown
     /// An earlier write failure left the file in doubt; the handle only reads until reopened.
     Poisoned

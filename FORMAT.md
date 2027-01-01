@@ -213,6 +213,10 @@ and checksum are right. If either valid slot has an unknown version or feature,
 the file must not be written to. Otherwise the valid slot with the higher commit
 number is the current state.
 
+That slot may have been read from the system's memory and not be on the disk, even
+if a later flush succeeds. Write it again with the same bytes and flush before
+anything relies on it.
+
 **Committing.** Write all new pages to places the rule above allows, flush them,
 write the meta slot that is not current, and flush that.
 

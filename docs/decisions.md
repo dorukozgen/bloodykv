@@ -15,6 +15,7 @@ studied for their designs; no code was taken from any of them.
 - [8. Page numbers at commit time](#8-page-numbers-at-commit-time)
 - [9. One writer, one process](#9-one-writer-one-process)
 - [10. No foreign code](#10-no-foreign-code)
+- [11. Opening a database writes to it](#11-opening-a-database-writes-to-it)
 
 ## 1. Copy-on-write without a write-ahead log
 
@@ -177,3 +178,21 @@ grant.
 **Why.** Memory safety then rests on the compiler alone. Tests can replace the file system
 underneath the whole engine, which is how crashes and failing disks can be tested. And it is fast
 enough; see [the benchmarks](../benchmarks/README.md).
+
+## 11. Opening a database writes to it
+
+**Decision.** Opening writes the newest commit record once more, with the same bytes, and flushes it.
+
+**Alternatives.** The file could be trusted as it is. But when a flush fails, Linux counts the pages it
+could not write as written ([PostgreSQL's notes](https://wiki.postgresql.org/wiki/Fsync_Errors), and
+[Rebello et al., USENIX ATC 2020](https://www.usenix.org/conference/atc20/presentation/rebello) for ext4,
+XFS and Btrfs). A program that is started again may then find a commit that is not on the disk, and a
+flush that succeeds without writing it. LMDB puts the old record back when it cannot write the new one
+(`mdb.c` `mdb_env_write_meta`), which does not help when the program is stopped in between. redb marks the
+file as being in use whenever it opens one, and flushes that (`begin_writable`).
+
+**Why.** The first version trusted the file, and a test that went on after a failed flush lost whole
+databases: the next commit overwrote the only record that had reached the disk, and then the power
+failed. Now the rule is simple: what a newly opened database shows is on the disk. It costs one flush
+for every opening: 0.2 to 0.5 ms on the SSD used for the benchmarks, and more if the file was closed a
+moment ago and its new length is not on the disk yet.

@@ -70,6 +70,12 @@ MUTANTS = {
         "page_answers_to(covered, r)",
         "a flipped bit anywhere",
     ),
+    "newest commit not written again on opening": (
+        "src/database/open.blood",
+        "    file_write(file, r.slot * r.meta.page_size, meta_encode(r.meta, r.slot))?\n",
+        "",
+        "a new start",
+    ),
     "file cut shorter than the older record": (
         "src/database/database.blood",
         "std.num.max(w.durable_pages, w.settled_pages) * page_size",

@@ -216,6 +216,14 @@ Opening takes an exclusive lock, picks the newest valid slot and replays the
 free-space log. The work depends on the length of that log and not on the size of
 the database or on how it was closed: there is no clean shutdown to miss.
 
+What a file shows at that moment may exist in the system's memory and nowhere else.
+Perhaps the program that made the last commit was stopped before its flush returned.
+Perhaps the flush failed, and the system forgot which pages it had not written. To
+trust such a commit would be dangerous: it can still vanish, and the next one
+overwrites the only record that did reach the disk. So opening writes the record it
+chose once more, with the same bytes, and flushes it. What a newly opened database
+shows is on the disk.
+
 A file that a crash caught during its creation is recognized by its bytes, which
 are the same for every new database, and is created again.
 
@@ -247,7 +255,8 @@ An error says what the caller may do next:
 
 A failed flush is final because the operating system may have dropped the pages it
 could not write and will report success the next time. Trying again would turn a
-reported failure into silent loss.
+reported failure into silent loss. Reopening does not trust the file either; see
+[above](#opening-a-file).
 
 ## Invariants
 
@@ -265,6 +274,7 @@ every step of random histories, and which `Database.verify` runs on demand.
 | 7 | The free-space log replays to the allocator's state. | `space_load` |
 | 8 | No page that a needed snapshot can reach is ever written. | the allocator and crash tests |
 | 9 | The file opens at a committed state no older than the last promised one. | the crash tests |
+| 10 | What a newly opened database shows is on the disk. | the crash tests |
 
 ## What is not here
 

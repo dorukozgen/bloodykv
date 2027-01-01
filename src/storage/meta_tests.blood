@@ -67,3 +67,11 @@ test "what is not a database is told apart from what is damaged or too new" {
     t_resum(mut file, 1)
     assert (try meta_recover(file)).err() == .Some(Error.UnsupportedFormat { version: 1, features: 4 })
 }
+
+test "a record that was read is written again byte by byte the same" {
+    for size in [4096u64, 65536] {
+        let file = t_file(size, 8, 9)
+        let r = meta_recover(file)?
+        assert file.view_of()[r.slot * size..(r.slot + 1) * size].eq(meta_encode(r.meta, r.slot))
+    }
+}
