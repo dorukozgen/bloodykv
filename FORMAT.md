@@ -1,13 +1,15 @@
 # File format, version 1
 
 This is the complete specification of a BloodyKV database file. A program that
-follows it can read and write databases without looking at the source. The
-format may still change before 1.0. From the first release on, every change
-raises the version.
+follows it can read and write databases without looking at the source.
+[`tests/format.py`](tests/format.py) is one that reads them, and the tests make
+sure that it agrees with the engine. The format may still change before 1.0. From
+the first release on, every change raises the version.
 
 All integers are little-endian unless stated otherwise. `a..b` means the bytes
 from offset `a` up to and not including `b`. LEB128 is the unsigned variable
-length encoding, in its shortest form.
+length encoding, in its shortest form. XXH64 is the hash function
+[specified here](https://github.com/Cyan4973/xxHash/blob/dev/doc/xxhash_spec.md).
 
 - [Pages](#pages)
 - [References](#references)

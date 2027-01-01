@@ -91,6 +91,7 @@ Blood 0.0.30 is pinned in `workspace.blood`, and needs Clang 16 or newer.
 blood test
 blood lint
 python3 tests/mutants.py
+python3 tests/format.py
 ```
 
 - [ARCHITECTURE.md](ARCHITECTURE.md): how it works and why it is safe
