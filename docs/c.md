@@ -173,9 +173,9 @@ before it could say anything. So neither `if (status)` nor `if (!status)` tells 
 
 `BKV_TRAPPED` has one of two reasons. Most often a pointer was NULL or two buffers overlapped. Such a call has
 not even begun, and everything goes on. Otherwise memory ran out, or the library has a bug. Then whatever the
-call was using stays in use. Calls with that transaction answer `BKV_BUSY` from then on, and if it is the write
-transaction, its database can neither be written to nor closed any more. End the program. The file is as safe as
-after any other crash.
+call was using stays in use. Calls with that transaction answer `BKV_BUSY` from then on. If it is the write
+transaction, its database can neither be written to nor closed any more, and a thread that waits for it waits
+forever. End the program. The file is as safe as after any other crash.
 
 `bkv_last_trap_msg` says what happened, and `bkv_last_trap_code` is not 0 even where there is no text. Ask them
 right after the call, and in the same thread: every other call replaces the answer, `bkv_message` included.

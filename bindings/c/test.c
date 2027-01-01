@@ -863,12 +863,13 @@ static void *add_up(void *argument) {
     return NULL;
 }
 
-static atomic_uint transfers;
+/* Every thread gets other random numbers. */
+static atomic_uint seeds;
 
 /* Several of these wait for each other. */
 static void *move_money(void *argument) {
     bkv_Db db = *(bkv_Db *)argument;
-    uint64_t random = 1099511628211u + transfers++;
+    uint64_t random = 1099511628211u + seeds++;
     for (int i = 0; i < 200; i++) {
         bkv_Tx tx;
         bkv_Table table;
@@ -1000,7 +1001,7 @@ static void test_handing_over(void) {
 /* Uses a database until somebody closes it. */
 static void *use_up(void *argument) {
     bkv_Db db = *(bkv_Db *)argument;
-    uint64_t random = 99194853094755497u + transfers++;
+    uint64_t random = 99194853094755497u + seeds++;
     while (true) {
         bkv_Tx tx;
         bool write = next_random(&random) % 8 == 0;
@@ -1061,7 +1062,7 @@ static void storm_path(char path[16], size_t file) { snprintf(path, 16, "storm%z
 
 static void *storm(void *argument) {
     (void)argument;
-    uint64_t random = 6364136223846793005u + transfers++;
+    uint64_t random = 6364136223846793005u + seeds++;
     for (int i = 0; i < 250000; i++) {
         uint8_t key[8] = {(uint8_t)(next_random(&random) % 50)}, value[64] = {0};
         uint64_t key_len, value_len;
