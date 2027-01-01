@@ -58,6 +58,48 @@ MUTANTS = {
         "written_by > 0",
         "power loss",
     ),
+    "single-flush commits trusted without looking": (
+        "src/space/space.blood",
+        "    let recent = recent_pages(file, m, replay)?\n",
+        "    let recent: Vec<Outgoing> = []\n",
+        "power loss",
+    ),
+    "pages of lost sessions taken for new ones": (
+        "src/space/space.blood",
+        "page_stamp(buf) != stamp ||",
+        "page_txn(buf) != stamp.txn ||",
+        "left over from a lost session",
+    ),
+    "single flush although a place was written twice": (
+        "src/database/commit.blood",
+        "tx.recorded && !tx.unclear &&",
+        "tx.recorded &&",
+        "wrote a place twice",
+    ),
+    "single flush however much was written": (
+        "src/database/commit.blood",
+        " && tx.unflushed_bytes <= SINGLE_FLUSH_LIMIT",
+        "",
+        "wrote much flush twice",
+    ),
+    "pages expected that were cut off the file": (
+        "src/space/space.blood",
+        "if at >= m.page_count || pageset_has(r.free, at)",
+        "if pageset_has(r.free, at)",
+        "the allocator never",
+    ),
+    "pages of a single-flush commit not written again on opening": (
+        "src/database/open.blood",
+        "    recent.push(Outgoing { number: r.slot, buf: meta_encode(r.meta, r.slot) })\n",
+        "    recent = [Outgoing { number: r.slot, buf: meta_encode(r.meta, r.slot) }]\n",
+        "a new start",
+    ),
+    "record of a commit that was taken back left alone": (
+        "src/database/open.blood",
+        "    if r.settled == r.meta.txn {",
+        "    if false {",
+        "left over from a lost session",
+    ),
     "checksum bits of references ignored": (
         "src/page/format.blood",
         "(page_checksum(p) >> REF_TAG_SHIFT) == (r >> REF_TAG_SHIFT)",
@@ -72,7 +114,7 @@ MUTANTS = {
     ),
     "newest commit not written again on opening": (
         "src/database/open.blood",
-        "    file_write(file, r.slot * r.meta.page_size, meta_encode(r.meta, r.slot))?\n",
+        "    write_runs(file, r.meta.page_size, recent)?\n",
         "",
         "a new start",
     ),

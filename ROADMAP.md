@@ -40,12 +40,14 @@ lose or damage data stops everything else.
       committed state no older than the last one promised.
 - [x] Every disk operation can fail, and the error says truthfully what became of the transaction.
 - [x] Savepoints and transactions larger than their memory budget agree with the reference.
+- [x] What a database shows when it is opened after a failed flush is on the disk.
 
 ## Phase 4: snapshots and concurrency
 
 - [x] Readers on several threads see only whole transactions while a writer runs.
 - [x] Pages an old reader needs are kept, and reused once it is gone.
-- [x] The commit protocol and the rule for reusing pages hold in every state of a model.
+- [x] The commit protocol and the rule for reusing pages hold in every state of a model, also when
+      a flush fails.
 
 ## Phase 5: developer experience
 
@@ -59,8 +61,8 @@ lose or damage data stops everything else.
 
 - [x] A benchmark suite that runs the same workloads on other engines:
       [benchmarks/README.md](benchmarks/README.md).
-- [ ] Commits with a single flush, as an option. Recovery would check the pages the newest commit
-      wrote, which the free-space log lists.
+- [x] Commits with a single flush, as an option. They pass the same tests as the others, and take
+      about half the time if they are small.
 - [ ] Loading sorted data straight into full pages.
 - [ ] Results for databases several times larger than memory, and with cold caches.
 - [ ] Results on a machine with nothing else to do, with confidence intervals.

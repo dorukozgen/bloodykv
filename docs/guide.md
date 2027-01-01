@@ -123,12 +123,18 @@ writes the changes made so far to the file, so set them around steps and not aro
 `tx.commit()` returns when the data is safe from a power loss. That takes two flushes, which is most
 of the time a small transaction takes.
 
-`tx.commit_with(.Deferred)` skips them. The commit is atomic and visible like any other, but a crash,
-of the program or of the system, takes the database back to the last immediate commit, and never to a
-state in between. The next immediate commit, `db.sync()` or closing the database makes it durable.
+`tx.commit_with(.SingleFlush)` makes the same promise with one, in about half the time. If the power
+fails before that flush returns, opening the database finds out whether all pages of the commit are there,
+and takes it back if not. This trusts the checksum to tell a torn page from a whole one, which is a bad
+idea only where somebody else chooses both the data and the moment of the power failure. Where one flush
+is not enough, such as after writing more than 1 MiB, the commit uses two.
+
+`tx.commit_with(.Deferred)` skips both. The commit is atomic and visible like any other, but a crash,
+of the program or of the system, takes the database back to the last durable commit, and never to a
+state in between. The next commit of another kind, `db.sync()` or closing the database makes it durable.
 
 To store much data fast, put many changes in one transaction. In the benchmarks, a durable
-transaction with a hundred changes takes about six times as long as one with a single change.
+transaction with a hundred changes takes about four times as long as one with a single change.
 
 ## Errors
 
@@ -148,6 +154,9 @@ transaction with a hundred changes takes about six times as long as one with a s
   `db.stats()` tells how many readers there are and how old the oldest snapshot is.
 - **The file shrinks when it is closed**, and only at its end. `db.compact_into(path)` writes a copy
   without any free space.
+- **Opening writes.** The newest commit record is written and flushed once more, to be sure that it is on
+  the disk. So even a program that only reads needs permission to write, and changes the file's
+  modification time.
 - **Only local file systems.** Network file systems may not keep mappings and writes in step.
 - **Do not change the file from outside** while it is open. Other programs are kept out by an advisory
   lock, which they may ignore; a program that cuts the file short while it is mapped crashes this one.

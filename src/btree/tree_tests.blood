@@ -10,7 +10,7 @@ priv fn t_pages(image: Vec<u8>, page_size: u64, page_count: u64) -> Pages {
 priv fn t_work(page_size: u64) -> Work {
     let space = space_new()
     let claims = claims_new(space)
-    Work { txn: 1, durable: 0, base: t_pages([], page_size, FIRST_PAGE), frames: frames_new(page_size), space, claims, path: [] }
+    Work { stamp: Stamp { txn: 1, session: 0 }, durable: 0, base: t_pages([], page_size, FIRST_PAGE), frames: frames_new(page_size), space, claims, path: [] }
 }
 
 priv fn t_work_close(move w: Work) { let Work { base, .. } = move w; pages_close(move base) }
@@ -26,15 +26,15 @@ priv fn t_commit(mut w: Work, mut t: Tree, mut image: Vec<u8>) fails { Error } {
         while image.len() < o.number * ps + o.buf.len() { image.push(0) }
         let _ = std.slice.copy_bytes(mut image.slice_mut(o.number * ps, o.number * ps + o.buf.len()), o.buf)
     }
-    let plan = space_plan(mut w.space, mut w.claims, w.txn, ps, meta_tail_room(ps))?
+    let plan = space_plan(mut w.space, mut w.claims, w.stamp, ps, meta_tail_room(ps))?
     for (number, page) in plan.pages {
         while image.len() < (number + 1) * ps { image.push(0) }
         let _ = std.slice.copy_bytes(mut image.slice_mut(number * ps, (number + 1) * ps), page)
     }
     while image.len() < plan.page_count * ps { image.push(0) }
-    space_apply(mut w.space, move plan, w.txn, w.durable)?
-    w.durable = w.txn
-    w.txn += 1
+    space_apply(mut w.space, move plan, w.stamp.txn, w.durable)?
+    w.durable = w.stamp.txn
+    w.stamp.txn += 1
     space_reclaim(mut w.space, [w.durable, w.durable - 1])?
     w.claims = claims_new(w.space)
     let old = std.mem.replace(mut w.base, move t_pages(image, ps, w.space.page_count))

@@ -13,10 +13,19 @@
 /// the system may have dropped pages it had accepted, so the handle stops writing. A failure in
 /// steps 3 and 4 leaves open whether the record reached the disk: that is `CommitUnknown`, and
 /// reopening the database settles it.
+///
+/// A single-flush commit leaves out step 2 and says so in its record. The record can then get to the
+/// disk before the pages do. Whoever opens the file looks at the pages of such a commit first, and
+/// goes back to the other record if one is missing. That other commit is whole, as always, and this
+/// one was not promised to anyone, because its flush had not returned.
 namespace bloodykv
 
 /// Consecutive pages are gathered into writes of up to this many bytes.
 priv const GATHER: u64 = 1_048_576
+
+/// A commit may skip the first flush only if it and the deferred commits before it wrote no more
+/// bytes than this, because opening the file reads all of them and writes them again.
+priv const SINGLE_FLUSH_LIMIT: u64 = 1_048_576
 
 /// Why a commit did not go through, and whether the handle may go on writing.
 @derive(Copy)
@@ -47,13 +56,20 @@ pub fn WriteTx.commit_with(move tx: WriteTx, how: Durability) -> u64 needs { std
 /// Ends a transaction: puts the allocator back where it was if its changes were not stored, and
 /// hands the writer's state to whoever writes next.
 priv fn tx_end(move tx: WriteTx, abandon: bool) needs { std.sys.Fs } {
-    let WriteTx { inner, work, slot, durable, settled, durable_pages, settled_pages, file_len, .. } = move tx
+    // A transaction that was given up after writing leaves pages behind that carry its number, and
+    // the next one will have the same.
+    if abandon && tx.wrote { tx.unclear = true }
+    let WriteTx {
+        inner, work, slot, durable, settled, durable_pages, settled_pages, session, recorded,
+        unflushed_bytes, unclear, file_len, ..
+    } = move tx
     let Work { base, frames, space, claims, .. } = move work
     let sound = true
     if abandon { sound = (try space_abandon(mut space, move claims)).is_ok() }
     frames_reset(mut frames)
     let writer: Option<Writer> = .Some(Writer {
-        space, frames, file_len, slot, durable, settled, durable_pages, settled_pages,
+        space, frames, file_len, slot, durable, settled, durable_pages, settled_pages, session, recorded,
+        unflushed_bytes, unclear,
     })
     let back: Option<Pages> = .Some(move base)
     inner.with { i =>
@@ -78,20 +94,24 @@ priv fn tx_store(mut tx: WriteTx, how: Durability) -> bool needs { std.sys.Fs } 
         .Ok(.Some(plan)) => plan
         .Ok(.None) => {
             // Nothing new, but earlier deferred commits may still have to be made durable.
-            if how is .Immediate && tx.durable < tx.live.txn {
+            if !(how is .Deferred) && tx.durable < tx.live.txn {
+                let single = how is .SingleFlush && tx_may_skip_flush(tx)
                 let chain = tx.work.space.chain.clone()
-                let record = tx_record(tx, tx.live, chain, tx.work.space.base_pages, tx.work.space.tail)
+                let record = tx_record(tx, tx.live, chain, tx.work.space.base_pages, tx.work.space.tail, single)
                 tx_make_durable(mut tx, record)?
             }
             return false
         }
     }
     for (number, buf) in plan.pages { out.push(Outgoing { number, buf: buf.clone() }) }
+    for o in out { tx.unflushed_bytes += o.buf.len() }
+    if tx.wrote || plan.restarted { tx.unclear = true }
     if (try tx_write_pages(mut tx, mut out, plan.page_count)) is .Err(error) { fail NotStored { error, poison: false } }
 
-    let next = Snapshot { txn: tx.work.txn, page_count: plan.page_count, catalog: tx.catalog }
-    if how is .Immediate {
-        let record = tx_record(tx, next, plan.chain.clone(), plan.base_pages, plan.tail)
+    let next = Snapshot { txn: tx.work.stamp.txn, page_count: plan.page_count, catalog: tx.catalog }
+    if !(how is .Deferred) {
+        let single = how is .SingleFlush && tx_may_skip_flush(tx)
+        let record = tx_record(tx, next, plan.chain.clone(), plan.base_pages, plan.tail, single)
         tx_make_durable(mut tx, record)?
     }
     if (try space_apply(mut tx.work.space, move plan, next.txn, tx.work.durable)) is .Err(error) { fail NotStored { error, poison: true } }
@@ -118,15 +138,29 @@ priv fn tx_prepare(mut tx: WriteTx, mut out: Vec<Outgoing>) -> Option<SpacePlan>
     tx.catalog.root = work_place(mut tx.work, tx.catalog.root, false, mut out)?
     if tx.catalog == tx.live.catalog { return .None }
     let size = work_page_size(tx.work)
-    .Some(space_plan(mut tx.work.space, mut tx.work.claims, tx.work.txn, size, meta_tail_room(size))?)
+    .Some(space_plan(mut tx.work.space, mut tx.work.claims, tx.work.stamp, size, meta_tail_room(size))?)
 }
 
-priv fn tx_record(tx: WriteTx, s: Snapshot, move chain: Vec<u64>, base_pages: u64, tail: std.bytes.Bytes) -> Meta {
+/// Whether the record may go to the disk together with the pages it leads to. Opening the file must
+/// then be able to tell from the file alone whether all of them got there:
+///
+/// - The log lists them, commit by commit.
+/// - Each carries a stamp that nothing written to its place before can have. Commits of a session
+///   have different numbers. The session's own number is on the disk already, so no session after a
+///   crash can have it as well. Where a place was written twice with one stamp, which writing ahead
+///   and giving up can lead to, `unclear` is set.
+/// - They are few.
+priv fn tx_may_skip_flush(tx: WriteTx) -> bool {
+    tx.recorded && !tx.unclear && tx.unflushed_bytes <= SINGLE_FLUSH_LIMIT && tx.session < LAST_SESSION
+}
+
+priv fn tx_record(tx: WriteTx, s: Snapshot, move chain: Vec<u64>, base_pages: u64, tail: std.bytes.Bytes, single: bool) -> Meta {
     Meta {
         page_size: work_page_size(tx.work), txn: s.txn, page_count: s.page_count,
         catalog: s.catalog.root, tables: s.catalog.len,
         log_head: if chain.is_empty() { NO_REF } else { chain[chain.len() - 1] },
-        log_pages: chain.len(), base_pages, tail: tail.clone(),
+        log_pages: chain.len(), base_pages, session: tx.session,
+        unflushed: if single { tx.durable + 1 } else { 0 }, tail: tail.clone(),
     }
 }
 
@@ -134,8 +168,10 @@ priv fn tx_record(tx: WriteTx, s: Snapshot, move chain: Vec<u64>, base_pages: u6
 priv fn tx_make_durable(mut tx: WriteTx, record: Meta) needs { std.sys.Fs } fails { NotStored } {
     let slot = tx.slot
     let page = meta_encode(record, slot)
-    let ordered = tx.inner.with { i => try file_barrier(i.file) }
-    if ordered is .Err(error) { fail NotStored { error, poison: true } }
+    if record.unflushed == 0 {
+        let ordered = tx.inner.with { i => try file_barrier(i.file) }
+        if ordered is .Err(error) { fail NotStored { error, poison: true } }
+    }
     let written = tx.inner.with { i =>
         try {
             file_write(i.file, slot * i.page_size, page)?
@@ -148,6 +184,9 @@ priv fn tx_make_durable(mut tx: WriteTx, record: Meta) needs { std.sys.Fs } fail
     tx.settled_pages = tx.durable_pages
     tx.durable = record.txn
     tx.durable_pages = record.page_count
+    tx.recorded = true
+    tx.unflushed_bytes = 0
+    tx.unclear = false
 }
 
 priv fn tx_publish(tx: WriteTx) {
@@ -175,6 +214,7 @@ priv fn tx_write_pages(mut tx: WriteTx, mut out: Vec<Outgoing>, page_count: u64)
         tx.inner.with { i => try file_resize(i.file, len) }?
         tx.file_len = len
     }
+    tx.wrote = true
     tx.inner.with { i => try write_runs(i.file, size, out) }?
     if seen_room_of(tx.work.base) < page_count {
         let grown = tx.work.base.seen.with { old => seen_grow(old, seen_goal(page_count)) }

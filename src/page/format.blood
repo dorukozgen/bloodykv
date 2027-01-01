@@ -21,6 +21,7 @@ priv const AT_PREFIX: u64 = 20
 priv const AT_HEAP: u64 = 22
 priv const AT_DEAD: u64 = 24
 priv const AT_RESERVED: u64 = 26
+priv const AT_SESSION: u64 = 28
 priv const AT_LINK: u64 = 32
 
 /// The reference that points nowhere: an empty tree, or the end of a chain.
@@ -71,9 +72,23 @@ priv fn page_set_link(mut p: [u8], link: u64) { std.bytes.store_u64_le_slice(mut
 @inline
 priv fn page_sum(covered: [u8], number: u64) -> u64 { std.hash.xxh64(covered[AT_TXN..], number) }
 
-/// Stamps a finished page with its transaction and checksum and answers the reference to it.
-priv fn page_seal(mut p: [u8], number: u64, txn: u64) -> u64 {
-    std.bytes.store_u64_le_slice(mut p, AT_TXN, txn)
+/// Sessions are counted up to here. Any later ones all have this number, and cannot skip a flush.
+priv const LAST_SESSION: u64 = 0xffff_ffff
+
+/// Which write of a page this is: the transaction, and the session it ran in. No two writes that a
+/// crash could confuse have the same stamp; see `tx_may_skip_flush`.
+@derive(Copy, Eq)
+priv struct Stamp { txn: u64, session: u64 }
+
+@inline
+priv fn page_stamp(p: [u8]) -> Stamp {
+    Stamp { txn: page_txn(p), session: std.bytes.load_u32_le(p, AT_SESSION).to_u64() }
+}
+
+/// Finishes a page with its stamp and checksum and answers the reference to it.
+priv fn page_seal(mut p: [u8], number: u64, stamp: Stamp) -> u64 {
+    std.bytes.store_u64_le_slice(mut p, AT_TXN, stamp.txn)
+    std.bytes.store_u32_le_slice(mut p, AT_SESSION, stamp.session.to_u32())
     let sum = page_sum(p, number)
     std.bytes.store_u64_le_slice(mut p, AT_CHECKSUM, sum)
     ref_make(number, sum)

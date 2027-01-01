@@ -167,7 +167,32 @@ was asked to. Writes may be torn at any byte, reordered between flushes, or lost
 when a flush fails.
 
 **Deferred commits** stop after step 1 and publish. They are atomic and isolated
-like any other; a crash takes the database back to the last immediate commit.
+like any other; a crash takes the database back to the last durable commit.
+
+**Single-flush commits** leave out step 2, which saves about half the time of a small
+commit. Their record can reach the disk before their pages do, so it says from which
+commit on the pages were not flushed ahead of it. Whoever opens the file looks at
+those pages first. The free-space log lists what each of these commits took, and each
+page carries a stamp: the number of its commit, and that of the session, which goes up
+whenever a database is opened and written to. If a page is missing, torn, or left over
+from another commit or session, opening goes back to the other record. That one is
+whole, and nobody was promised the newer one, because its flush had not returned.
+
+Such a check is only as good as the stamps: no place may be written twice with the
+same one. The numbers of commits repeat after a crash, which the number of the session
+tells apart once it is on the disk itself, and when a transaction is given up after it
+wrote pages. So some commits flush twice even if they were asked not to:
+
+- the first durable one of a session;
+- one of a transaction that wrote ahead of its commit, or that follows one which was
+  given up after writing;
+- one that starts the free-space log over, since that no longer says what it took;
+- one that wrote more than 1 MiB, together with the deferred commits before it. Opening
+  the file reads all of that.
+
+What remains is more trust in the checksum. The other commits need it to tell a torn
+record from a whole one, and these for their pages as well. XXH64 does that, unless
+somebody chooses both the data and the moment of the crash.
 
 ## Free space
 
@@ -213,16 +238,18 @@ but never shorter than either meta slot says.
 ## Opening a file
 
 Opening takes an exclusive lock, picks the newest valid slot and replays the
-free-space log. The work depends on the length of that log and not on the size of
-the database or on how it was closed: there is no clean shutdown to miss.
+free-space log. After a single-flush commit it also reads the pages of that commit. The
+work depends on the length of the log and not on the size of the database or on how it
+was closed: there is no clean shutdown to miss.
 
 What a file shows at that moment may exist in the system's memory and nowhere else.
 Perhaps the program that made the last commit was stopped before its flush returned.
 Perhaps the flush failed, and the system forgot which pages it had not written. To
 trust such a commit would be dangerous: it can still vanish, and the next one
 overwrites the only record that did reach the disk. So opening writes the record it
-chose once more, with the same bytes, and flushes it. What a newly opened database
-shows is on the disk.
+chose once more, with the same bytes, and the pages that were flushed along with it,
+and flushes them. What a newly opened database shows is on the disk. If the other slot
+turned out to hold nothing usable, it gets the same record, so that there are two again.
 
 A file that a crash caught during its creation is recognized by its bytes, which
 are the same for every new database, and is created again.
@@ -256,7 +283,9 @@ An error says what the caller may do next:
 A failed flush is final because the operating system may have dropped the pages it
 could not write and will report success the next time. Trying again would turn a
 reported failure into silent loss. Reopening does not trust the file either; see
-[above](#opening-a-file).
+[above](#opening-a-file). Until then reads go on, but the system may put what is on the
+disk in place of what it could not write. What deferred commits wrote can then turn out
+to be `Corrupt`.
 
 ## Invariants
 

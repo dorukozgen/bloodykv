@@ -1,6 +1,6 @@
 /// A disk for crash tests. It records every write, resize and flush the engine makes, in order,
 /// and can then put together any file a power loss could have left: everything flushed is there,
-/// and of what came after the last flush, any mix of 512-byte sectors, in any order.
+/// and of what came after the last flush, any mix of sectors or blocks, in any order.
 namespace bloodykv
 
 priv enum DiskOp {
@@ -121,20 +121,23 @@ priv fn t_advance(mut p: Platter, op: DiskOp) {
 }
 
 /// One file a crash at this moment could leave. `keep` of 0 loses everything loose, 8 keeps all of
-/// it, and anything between keeps each sector with that many chances in 8.
+/// it, and anything between keeps each piece with that many chances in 8. Pieces are sectors of 512
+/// bytes, the least a disk writes, or blocks of 4096, which is what an operating system hands to it:
+/// with sectors alone, a page that is old as a whole would hardly ever come up.
 priv fn t_crash(p: Platter, mut rng: std.rand.Rng, keep: u64) -> Vec<u8> { t_after_loss(p, mut rng, keep, keep) }
 
 /// [[t_crash]] with chances of its own for changes to the file's length.
 priv fn t_after_loss(p: Platter, mut rng: std.rand.Rng, keep: u64, keep_len: u64) -> Vec<u8> {
     let file = p.safe.clone()
+    let piece: u64 = if rng.below(2) == 0 { 512 } else { 4096 }
     for op in p.loose {
         match op {
             .Resize { len } => if rng.below(8) < keep_len { t_resize(mut file, len) }
             .Write { at, bytes } => {
                 let from: u64 = 0
                 while from < bytes.len() {
-                    // Sector borders are those of the disk, not of the write.
-                    let to = std.num.min(bytes.len(), from + 512 - (at + from) % 512)
+                    // Borders are those of the disk, not of the write.
+                    let to = std.num.min(bytes.len(), from + piece - (at + from) % piece)
                     if rng.below(8) < keep { t_apply(mut file, at + from, bytes.view_of()[from..to]) }
                     from = to
                 }

@@ -31,6 +31,15 @@ priv struct Writer {
     /// shorter than either, even where the newest commit gave up pages at its end.
     durable_pages: u64
     settled_pages: u64
+    /// The number of this session, and whether a commit record on disk has it yet. Until one does,
+    /// a crash could lead to another session with the same number.
+    session: u64
+    recorded: bool
+    /// What was written since the newest durable commit, without what was written ahead of a commit.
+    unflushed_bytes: u64
+    /// Whether some place was written twice with the same stamp since then, or the log does not
+    /// say what was written.
+    unclear: bool
 }
 
 priv struct State {

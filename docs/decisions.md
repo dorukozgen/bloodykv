@@ -6,7 +6,7 @@ redb 5.0.1, LMDB 1.0.2, libmdbx 0.14.4, bbolt 1.5.1, SQLite 3.56.0. They were
 studied for their designs; no code was taken from any of them.
 
 - [1. Copy-on-write without a write-ahead log](#1-copy-on-write-without-a-write-ahead-log)
-- [2. Two flushes for each commit](#2-two-flushes-for-each-commit)
+- [2. Two flushes for each commit, or one on request](#2-two-flushes-for-each-commit-or-one-on-request)
 - [3. Both meta slots stay whole](#3-both-meta-slots-stay-whole)
 - [4. Node layout](#4-node-layout)
 - [5. References that carry checksum bits](#5-references-that-carry-checksum-bits)
@@ -33,10 +33,11 @@ mechanism that fits in a few pages of explanation. The price is that a small
 commit writes every page from the leaf to the root, about 24 KiB for a table with
 a million entries.
 
-## 2. Two flushes for each commit
+## 2. Two flushes for each commit, or one on request
 
 **Decision.** Data pages are flushed before the commit record is written, and the
-record is flushed after it.
+record is flushed after it. `Durability.SingleFlush` leaves out the first flush, and
+opening the file then looks at the pages of the newest commit.
 
 **Alternatives.** redb writes both and flushes once by default. Recovery then has
 to verify the checksum of every page the newest commit can reach, and fall back if
@@ -44,11 +45,18 @@ one is missing (redb `docs/design.md`, `src/db.rs` `do_repair`). Its documentati
 adds that someone who controls the data and the moment of a crash could make a
 partial commit look complete, because the checksum is not a cryptographic one.
 
-**Why.** It is what LMDB and bbolt do by default, its correctness argument is
-short, and it does not depend on the quality of a checksum. The free-space log
-names every page a commit wrote, so a one-flush commit whose recovery reads only
-the last transaction's pages remains possible; it is on the
-[roadmap](../ROADMAP.md) and would be a choice, not the default.
+**Why.** Two flushes are what LMDB and bbolt do by default, the correctness argument
+is short, and it does not depend on the quality of a checksum. That makes them the
+default here. But flushing is most of what a small commit takes, and a program that
+makes many of them may prefer one flush.
+
+The free-space log names every page a commit wrote. So opening reads just those, 1 MiB
+at the most, and not everything the commit can reach. To tell a page from what an
+earlier write left in its place, it carries the number of its commit and of the session;
+a checksum alone would take an old page for a good one. What it costs is trust in the
+checksum, as in redb, and one thing more: if a page of the newest commit is damaged
+later on, that looks like a commit that was not finished, and it is taken back instead
+of being reported.
 
 ## 3. Both meta slots stay whole
 
@@ -182,6 +190,7 @@ enough; see [the benchmarks](../benchmarks/README.md).
 ## 11. Opening a database writes to it
 
 **Decision.** Opening writes the newest commit record once more, with the same bytes, and flushes it.
+If its commit was made with a single flush, the pages that were flushed along with it are written as well.
 
 **Alternatives.** The file could be trusted as it is. But when a flush fails, Linux counts the pages it
 could not write as written ([PostgreSQL's notes](https://wiki.postgresql.org/wiki/Fsync_Errors), and
@@ -194,5 +203,5 @@ file as being in use whenever it opens one, and flushes that (`begin_writable`).
 **Why.** The first version trusted the file, and a test that went on after a failed flush lost whole
 databases: the next commit overwrote the only record that had reached the disk, and then the power
 failed. Now the rule is simple: what a newly opened database shows is on the disk. It costs one flush
-for every opening: 0.2 to 0.5 ms on the SSD used for the benchmarks, and more if the file was closed a
-moment ago and its new length is not on the disk yet.
+for every opening: about 0.25 ms on the SSD used for the benchmarks, and up to 1 ms if the file was closed
+a moment ago, because closing cuts it to size and its new length then goes to the disk as well.

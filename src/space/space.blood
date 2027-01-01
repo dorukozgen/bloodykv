@@ -57,6 +57,8 @@ priv struct SpacePlan {
     retired: Vec<Run>
     young: Vec<Run>
     chain: Vec<u64>
+    /// Whether the log starts over, and so no longer says what this commit took.
+    restarted: bool
     base_pages: u64
     tail: std.bytes.Bytes
     /// Log pages to write, as page numbers and whole pages.
@@ -238,12 +240,13 @@ priv fn space_trimmed(s: Space) -> u64 {
     end
 }
 
-/// Works out the log entries for committing transaction `txn` and where they go: into the tail,
+/// Works out the log entries for committing a transaction and where they go: into the tail,
 /// which holds up to `tail_room` bytes, or into new log pages when they no longer fit there.
 ///
 /// Nothing here changes what the allocator believes, apart from taking pages for the log under
 /// the same claims as everything else; [[space_apply]] does that once the commit has landed.
-priv fn space_plan(mut s: Space, mut c: Claims, txn: u64, page_size: u64, tail_room: u64) -> SpacePlan fails { Error } {
+priv fn space_plan(mut s: Space, mut c: Claims, stamp: Stamp, page_size: u64, tail_room: u64) -> SpacePlan fails { Error } {
+    let txn = stamp.txn
     let body = page_size - PAGE_HEADER
     let restart = s.chain.len() > LOG_SLACK + 2 * s.base_pages
     if restart {
@@ -279,7 +282,7 @@ priv fn space_plan(mut s: Space, mut c: Claims, txn: u64, page_size: u64, tail_r
         let take = std.num.min(body, stream.len() - at)
         let page: Vec<u8> = Vec.filled(page_size, 0)
         let older = if chain.is_empty() { NO_REF } else { chain[chain.len() - 1] }
-        chain.push(log_page_fill(mut page.view_of_mut(), stream.view_range(at, at + take), older, number, txn))
+        chain.push(log_page_fill(mut page.view_of_mut(), stream.view_range(at, at + take), older, number, stamp))
         pages.push((number, page))
         at += take
     }
@@ -289,6 +292,7 @@ priv fn space_plan(mut s: Space, mut c: Claims, txn: u64, page_size: u64, tail_r
         page_count,
         retired: std.mem.take(mut c.retired),
         young: std.mem.take(mut c.young),
+        restarted: restart,
         base_pages: if restart { chain.len() } else { s.base_pages },
         chain,
         tail,
@@ -309,12 +313,12 @@ priv fn space_unreferenced(s: Space, c: Claims, page_count: u64) -> Vec<Run> fai
     all
 }
 
-priv fn log_page_fill(mut p: [u8], entries: [u8], older: u64, number: u64, txn: u64) -> u64 {
+priv fn log_page_fill(mut p: [u8], entries: [u8], older: u64, number: u64, stamp: Stamp) -> u64 {
     p[AT_KIND] = KIND_SPACE
     set_u16(mut p, AT_COUNT, entries.len())
     page_set_link(mut p, older)
     let _ = std.slice.copy_bytes(mut p[PAGE_HEADER..PAGE_HEADER + entries.len()], entries)
-    page_seal(mut p, number, txn)
+    page_seal(mut p, number, stamp)
 }
 
 /// Makes a plan the allocator's state, now that its commit has landed. `durable` is the newest
@@ -334,8 +338,9 @@ priv fn space_apply(mut s: Space, move plan: SpacePlan, txn: u64, durable: u64) 
 }
 
 /// Reads the free-space log a commit record points at and rebuilds the allocator. `settled` is
-/// the older transaction whose snapshot must stay intact; see [[Recovered]].
-priv fn space_load(file: [u8], m: Meta, settled: u64) -> Space fails { Error } {
+/// the older transaction whose snapshot must stay intact; see [[Recovered]]. Answers as well which
+/// pages were flushed along with the record, and not before it; see [[recent_pages]].
+priv fn space_load(file: [u8], m: Meta, settled: u64) -> (Space, Vec<Outgoing>) fails { Error } {
     if m.log_pages >= m.page_count || m.base_pages > m.log_pages { fail corrupt(0, .Space) }
     let chain: Vec<u64> = []
     let r = m.log_head
@@ -354,17 +359,68 @@ priv fn space_load(file: [u8], m: Meta, settled: u64) -> Space fails { Error } {
         stream.push_bytes(p[PAGE_HEADER..PAGE_HEADER + u16_at(p, AT_COUNT)])
     }
     stream.push_bytes(m.tail.view_of())
-    let replay = replay_new(settled)
+    let replay = replay_new(settled, m.unflushed)
     if !replay_stream(mut replay, stream) || replay.txn != m.txn || replay.page_count != m.page_count {
         fail corrupt(0, .Space)
     }
     // The log's own pages hold data, so the log must not call them free.
     for c in chain { if pageset_has(replay.free, ref_number(c)) { fail corrupt(ref_number(c), .Space) } }
+    let recent = recent_pages(file, m, replay)?
     let pending = replay_pending(mut replay)
     let pending_pages: u64 = 0
     for batch in pending { pending_pages += runs_pages(batch.runs) }
-    Space {
+    let space = Space {
         page_count: replay.page_count, free: std.mem.replace(mut replay.free, move pageset_new()),
         pending, young: [], pending_pages, chain, base_pages: m.base_pages, tail: m.tail.clone(),
     }
+    (space, recent)
+}
+
+/// Finds the pages that were flushed along with a commit record and not before it, and makes sure
+/// that the record did not get to the disk without them. The log says what the commits since the
+/// last flush took, and which of them took what, so this reads just those pages. Each has to be
+/// what that very commit wrote in that very session. Whatever the newest snapshot no longer has
+/// may have been overwritten since, or cut off the end of the file.
+///
+/// Answers copies, and looks at nothing but the copies: after a failed flush, the system may put
+/// what is on the disk in place of what it showed before, at any moment.
+priv fn recent_pages(file: [u8], m: Meta, r: Replay) -> Vec<Outgoing> fails { Error } {
+    let found: Vec<Outgoing> = []
+    let seen = pageset_new()
+    for i in 0..r.recent.len() {
+        // A place can have been taken more than once. The last one counts.
+        let (run, txn) = r.recent[r.recent.len() - 1 - i]
+        let end = run.start + run.len
+        let at = run.start
+        while at < end {
+            if at >= m.page_count || pageset_has(r.free, at) || pageset_has(seen, at) { at += 1; continue }
+            let buf = written_copy(file, m, at, Stamp { txn, session: m.session })?
+            let n = buf.len() / m.page_size
+            if n > end - at || !pageset_add(mut seen, Run { start: at, len: n }) { fail corrupt(at, .Checksum) }
+            found.push(Outgoing { number: at, buf })
+            at += n
+        }
+    }
+    found
+}
+
+/// Copies the page at `number`, or the long value starting there, if it is what the commit with this
+/// stamp wrote.
+priv fn written_copy(file: [u8], m: Meta, number: u64, stamp: Stamp) -> Vec<u8> fails { Error } {
+    let at = number * m.page_size
+    if file.len() < at + m.page_size { fail corrupt(number, .Truncated) }
+    let (pages, covered) = written_extent(file[at..at + m.page_size], m.page_size)
+    if pages > (file.len() - at) / m.page_size { fail corrupt(number, .Truncated) }
+    let buf = file[at..at + pages * m.page_size].to_vec()
+    let same = written_extent(buf, m.page_size) == (pages, covered)
+    if !same || page_stamp(buf) != stamp || page_sum(buf.view_of()[..covered], number) != page_checksum(buf) {
+        fail corrupt(number, .Checksum)
+    }
+    buf
+}
+
+/// How many pages start with this one, and how many bytes of them its checksum covers.
+priv fn written_extent(p: [u8], page_size: u64) -> (u64, u64) {
+    if page_kind(p) != KIND_OVERFLOW || page_link(p) > MAX_VALUE_LEN { return (1, page_size) }
+    (overflow_pages(page_link(p), page_size), PAGE_HEADER + page_link(p))
 }

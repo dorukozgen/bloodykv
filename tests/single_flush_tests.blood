@@ -1,0 +1,220 @@
+/// Commits that flush once: that they do, and that a file they were interrupted in is told apart
+/// from one they finished in, even when what is left in place of a page looks like one.
+namespace bloodykv
+
+priv fn t_put_one(db: Database, key: [u8], value: [u8], how: Durability) -> u64 needs { std.sys.Fs } fails { Error } {
+    let tx = db.begin_write()?
+    let put = try { let t = tx.ensure_table("t")?; tx.insert(t, key, value)? }
+    if put is .Err(e) { tx.rollback(); fail e }
+    tx.commit_with(how)?
+}
+
+priv fn t_flushes(ops: [DiskOp]) -> u64 { ops.count { op => op is .Flush } }
+
+/// Runs a few commits on a recording disk, starting from `start`. Answers what was recorded and the
+/// file in the end, as its live contents, flushed or not.
+priv fn t_commit_all(start: Vec<u8>, commits: Vec<(str, str, Durability)>) -> (Vec<DiskOp>, Vec<u8>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let r = t_recorder(DiskFault { at: 0, code: 0 })
+    let file: Vec<u8> = []
+    provide { std.sys.MemFs, RecordedFs(r) } {
+        let done = try {
+            if !start.is_empty() { let _ = try std.sys.Fs.write(DISK_PATH, start) }
+            let db = Database.open(DISK_PATH)?
+            {
+                // Not closed before the file is read: closing would flush what was deferred.
+                defer { let _ = try Database.close(move db) }
+                for (key, value, how) in commits { let _ = t_put_one(db, key, value, how)? }
+                file = std.sys.Fs.read(DISK_PATH) ?? Vec.new()
+            }
+        }
+        assert done.is_ok()
+    }
+    (t_recorded(move r), file)
+}
+
+test "a single-flush commit flushes once, from the second commit of a session on" {
+    provide { std.sys.MemFs } {
+        let (ops, _) = t_commit_all([], [("a", "1", .Immediate), ("b", "2", .Immediate)])?
+        let two = t_flushes(ops)
+        let (ops, _) = t_commit_all([], [("a", "1", .SingleFlush), ("b", "2", .SingleFlush)])?
+        // The first one puts the session on record, and takes two flushes for it.
+        assert t_flushes(ops) == two - 1
+        let (ops, _) = t_commit_all([], [("a", "1", .Immediate), ("b", "2", .Deferred), ("c", "3", .SingleFlush)])?
+        assert t_flushes(ops) == two - 1
+    }
+}
+
+test "ones that wrote ahead or wrote much flush twice" {
+    provide { std.sys.MemFs } {
+        // How much memory there is, values of which size are written, and how many flushes the last
+        // of these commits takes. The others are deferred.
+        let cases: [(u64, Vec<u64>, u64); 6] = [
+            (65536, [40000], 1), (65536, [100000], 2),
+            (1 << 28, [1_000_000], 1), (1 << 28, [1_050_000], 2),
+            (1 << 28, [500_000, 500_000], 1), (1 << 28, [600_000, 500_000], 2),
+        ]
+        for (memory, sizes, expected) in cases {
+            let r = t_recorder(DiskFault { at: 0, code: 0 })
+            provide { std.sys.MemFs, RecordedFs(r) } {
+                let took = try t_last_flushes(r, memory, sizes)
+                assert took.ok() == .Some(expected)
+            }
+            let _ = t_recorded(move r)
+        }
+    }
+}
+
+priv fn t_last_flushes(r: Recorder, memory: u64, sizes: [u64]) -> u64 needs { std.sys.Fs } fails { Error } {
+    let db = Database.open_with(DISK_PATH, Options { max_dirty_bytes: memory })?
+    defer { let _ = try Database.close(move db) }
+    let _ = t_put_one(db, "a", "1", .Immediate)?
+    let before: u64 = 0
+    for i in 0..sizes.len() {
+        let value: Vec<u8> = Vec.filled(sizes[i], 7)
+        before = t_flushed_so_far(r)
+        let _ = t_put_one(db, "value $i", value, if i + 1 == sizes.len() { .SingleFlush } else { .Deferred })?
+    }
+    t_flushed_so_far(r) - before
+}
+
+priv fn t_flushed_so_far(r: Recorder) -> u64 { r.inner.with_mutex { mut log => t_flushes(log.ops) } }
+
+/// Commits that set the same key to the values `from`, `from + 1` and so on.
+priv fn t_series(from: u64, count: u64, first: Durability, rest: Durability) -> Vec<(str, str, Durability)> {
+    [("a", "${from + i}", if i == 0 { first } else { rest }) for i in 0..count]
+}
+
+// Deferred commits go back and forth between two places and durable ones around three, so that the
+// seventh commit of either session is the first after the start to go where the other one's went.
+test "a page left over from a lost session does not pass for the one that is missing" {
+    provide { std.sys.MemFs } {
+        let (_, base) = t_commit_all([], t_series(0, 2, .Immediate, .Immediate))?
+        let version = meta_recover(base)?.meta.txn
+        // A session whose commits get to the disk, but no record of them does.
+        let (_, lost) = t_commit_all(base, t_series(10, 7, .Deferred, .Deferred))?
+        assert meta_recover(lost)?.meta.txn == version
+        // The next session commits under the same numbers.
+        let (_, after) = t_commit_all(lost, t_series(20, 7, .Immediate, .SingleFlush))?
+        let newest = meta_recover(after)?.meta
+        assert newest.txn == version + 7 && newest.unflushed == newest.txn
+        // Put back, one at a time, what was in its places before.
+        let twins: u64 = 0
+        for page in FIRST_PAGE..std.num.min(lost.len(), after.len()) / 4096 {
+            let old = lost.view_of()[page * 4096..(page + 1) * 4096]
+            let new = after.view_of()[page * 4096..(page + 1) * 4096]
+            if page_txn(new) != newest.txn || old.eq(new) { continue }
+            if page_txn(old) == newest.txn && page_sum(old, page) == page_checksum(old) { twins += 1 }
+            let file = after.clone()
+            let _ = std.slice.copy_bytes(mut file.slice_mut(page * 4096, (page + 1) * 4096), old)
+            std.sys.Fs.write("/check.bkv", file)?
+            {
+                let db = Database.open("/check.bkv")?
+                defer { let _ = try Database.close(move db) }
+                let r = db.verify()?
+                let whole = db.read { mut tx => let t = tx.open_table("t")?; tx.get(t, b"a")? == .Some(b"25"[..]) }?
+                assert r.version == newest.txn - 1 && whole
+            }
+            // The record of the commit that was taken back is gone, and both slots lead somewhere.
+            let after = meta_recover(std.sys.Fs.read("/check.bkv")?)?
+            assert after.meta.txn == newest.txn - 1 && after.settled == newest.txn - 1
+            assert after.meta.session == newest.session
+        }
+        // At least one had the very same commit number and was good by itself.
+        assert twins > 0
+    }
+}
+
+/// Commits once more with so little memory that the transaction writes pages ahead, changes them and
+/// writes the changed ones to the same places. Answers what was recorded and the version.
+priv fn t_overwriting(r: Recorder) -> u64 needs { std.sys.Fs } fails { Error } {
+    let db = Database.open_with(DISK_PATH, Options { max_dirty_bytes: 20000 })?
+    defer { let _ = try Database.close(move db) }
+    let _ = t_put_one(db, "a", "1", .Immediate)?
+    let _ = t_recorded_so_far(r)
+    let tx = db.begin_write()?
+    let filled = try {
+        let t = tx.open_table("t")?
+        for round in 0u64..4 {
+            for i in 0u64..400 { let _ = tx.insert(t, t_u64(i), "round $round, entry $i")? }
+        }
+    }
+    if filled is .Err(e) { tx.rollback(); fail e }
+    tx.commit_with(.SingleFlush)?
+}
+
+/// Forgets what was recorded until now.
+priv fn t_recorded_so_far(r: Recorder) -> u64 { r.inner.with_mutex { mut log => let n = log.ops.len(); log.ops.clear(); n } }
+
+test "a transaction that wrote a place twice does not rely on the stamp in it" {
+    provide { std.sys.MemFs } {
+        let r = t_recorder(DiskFault { at: 0, code: 0 })
+        provide { std.sys.MemFs, RecordedFs(r) } {
+            let version = try t_overwriting(r)
+            assert version.is_ok()
+        }
+        let ops = t_recorded(move r)
+        // Some place was written more than once before the first flush, or this shows nothing. Since
+        // the earlier write may be the one that stays, the record must wait for that flush.
+        let places: Map<u64, u64> = Map.new()
+        let twice: u64 = 0
+        for op in ops {
+            match op {
+                .Write { at, bytes } => {
+                    assert at >= 2 * 4096
+                    for page in at / 4096..(at + bytes.len()) / 4096 {
+                        if places.contains(page) { twice += 1 }
+                        places.insert(page, 1)
+                    }
+                }
+                .Flush => break
+                _ => ()
+            }
+        }
+        assert twice > 0
+    }
+}
+
+test "a single-flush commit is kept when deferred ones before it grew and shrank the file" {
+    provide { std.sys.MemFs } {
+        let version: u64 = 0
+        {
+            let db = Database.open(DISK_PATH)?
+            defer { let _ = try Database.close(move db) }
+            let _ = t_put_one(db, "a", "1", .Immediate)?
+            let _ = t_put_one(db, "a", "2", .Immediate)?
+            let before = db.stats()?.pages
+            let long: Vec<u8> = Vec.filled(200000, 7)
+            let _ = t_put_one(db, "long", long, .Deferred)?
+            let grown = db.stats()?.pages
+            let _ = t_put_one(db, "long", "short", .Deferred)?
+            let _ = t_put_one(db, "a", "3", .Deferred)?
+            version = t_put_one(db, "a", "4", .SingleFlush)?
+            // The pages at the end of the file came and went without any durable commit in between.
+            assert grown > before + 40 && db.stats()?.pages < grown
+        }
+        assert meta_recover(std.sys.Fs.read(DISK_PATH)?)?.meta.unflushed > 0
+        let db = Database.open(DISK_PATH)?
+        defer { let _ = try Database.close(move db) }
+        assert db.verify()?.version == version
+    }
+}
+
+test "sessions that share the last number flush twice" {
+    provide { std.sys.MemFs } {
+        let (_, file) = t_commit_all([], t_series(0, 2, .Immediate, .Immediate))?
+        // As if it had been opened and written to four billion times.
+        for slot in 0u64..2 {
+            let .Valid { meta } = meta_decode(file.view_of()[slot * 4096..], slot) else { assert false; return }
+            meta.session = LAST_SESSION - 1
+            let _ = std.slice.copy_bytes(mut file.slice_mut(slot * 4096, (slot + 1) * 4096), meta_encode(meta, slot))
+        }
+        for _ in 0u64..2 {
+            let (ops, after) = t_commit_all(file, t_series(10, 3, .SingleFlush, .SingleFlush))?
+            // One for opening the file, and two for each commit.
+            assert t_flushes(ops) == 1 + 2 * 3
+            let newest = meta_recover(after)?.meta
+            assert newest.session == LAST_SESSION && newest.unflushed == 0
+            file = after
+        }
+    }
+}
