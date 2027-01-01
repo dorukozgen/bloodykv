@@ -1,0 +1,149 @@
+/// A disk for crash tests. It records every write, resize and flush the engine makes, in order,
+/// and can then put together any file a power loss could have left: everything flushed is there,
+/// and of what came after the last flush, any mix of 512-byte sectors, in any order.
+namespace bloodykv
+
+priv enum DiskOp {
+    Write { at: u64, bytes: Vec<u8> }
+    Resize { len: u64 }
+    Flush
+    /// The engine told its caller that this version is durable.
+    Promise { version: u64 }
+}
+
+/// Which operations to fail, counted from 1 over writes, resizes and flushes alike; 0 for none.
+@derive(Copy)
+priv struct DiskFault { at: u64, code: i32 }
+
+priv struct DiskLog { ops: Vec<DiskOp>, calls: u64, fault: DiskFault, failed: bool }
+
+priv struct Recorder { inner: Shared<Mutex<DiskLog>> }
+
+priv fn t_recorder(fault: DiskFault) -> Recorder {
+    Recorder { inner: Shared.new_mutex(DiskLog { ops: [], calls: 0, fault, failed: false }) }
+}
+
+priv fn t_recorded(move r: Recorder) -> Vec<DiskOp> {
+    let ops = r.inner.with_mutex { mut log => std.mem.take(mut log.ops) }
+    let Recorder { inner } = move r
+    inner.release_mutex()
+    ops
+}
+
+priv fn t_promise(r: Recorder, version: u64) {
+    r.inner.with_mutex { mut log => log.ops.push(DiskOp.Promise { version }) }
+}
+
+/// Counts a call and says whether to fail it.
+priv fn t_trip(r: Recorder) -> Option<i32> {
+    r.inner.with_mutex { mut log =>
+        log.calls += 1
+        if log.calls == log.fault.at { log.failed = true; .Some(log.fault.code) } else { .None }
+    }
+}
+
+priv fn t_note(r: Recorder, move op: DiskOp) {
+    let slot: Option<DiskOp> = .Some(move op)
+    r.inner.with_mutex { mut log => if slot.take() is .Some(next) { log.ops.push(next) } }
+}
+
+priv layer RecordedFs(r: Recorder): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if t_trip(r) is .Some(code) {
+            // A failing write may still have put some of its bytes down.
+            let part = bytes.len() / 2
+            let n = std.sys.Fs.write_at(fd, at, bytes[..part])?
+            t_note(r, .Write { at, bytes: bytes[..n].to_vec() })
+            fail std.sys.io_of(code, "")
+        }
+        t_note(r, .Write { at, bytes: bytes.to_vec() })
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
+        if t_trip(r) is .Some(code) { fail std.sys.io_of(code, "") }
+        t_note(r, .Resize { len })
+        std.sys.Fs.truncate(fd, len)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if t_trip(r) is .Some(code) { fail std.sys.io_of(code, "") }
+        t_note(r, .Flush)
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+/// The disk as recorded up to some operation: what is safe, and what a crash may or may not keep.
+priv struct Platter { safe: Vec<u8>, loose: Vec<DiskOp>, promised: u64 }
+
+priv fn t_resize(mut file: Vec<u8>, len: u64) {
+    if len < file.len() { file.truncate(len) } else { file.resize_u8(len, 0) }
+}
+
+priv fn t_apply(mut file: Vec<u8>, at: u64, bytes: [u8]) {
+    if file.len() < at + bytes.len() { t_resize(mut file, at + bytes.len()) }
+    let _ = std.slice.copy_bytes(mut file.slice_mut(at, at + bytes.len()), bytes)
+}
+
+/// Takes the disk one recorded operation further.
+priv fn t_advance(mut p: Platter, op: DiskOp) {
+    match op {
+        .Flush => {
+            for done in p.loose {
+                match done {
+                    .Write { at, bytes } => t_apply(mut p.safe, at, bytes)
+                    .Resize { len } => t_resize(mut p.safe, len)
+                    _ => ()
+                }
+            }
+            p.loose.clear()
+        }
+        .Promise { version } => p.promised = version
+        _ => p.loose.push(op.clone())
+    }
+}
+
+/// One file a crash at this moment could leave. `keep` of 0 loses everything loose, 8 keeps all of
+/// it, and anything between keeps each sector with that many chances in 8.
+priv fn t_crash(p: Platter, mut rng: std.rand.Rng, keep: u64) -> Vec<u8> {
+    let file = p.safe.clone()
+    for op in p.loose {
+        match op {
+            .Resize { len } => if rng.below(8) < keep { t_resize(mut file, len) }
+            .Write { at, bytes } => {
+                let from: u64 = 0
+                while from < bytes.len() {
+                    // Sector borders are those of the disk, not of the write.
+                    let to = std.num.min(bytes.len(), from + 512 - (at + from) % 512)
+                    if rng.below(8) < keep { t_apply(mut file, at + from, bytes.view_of()[from..to]) }
+                    from = to
+                }
+            }
+            _ => ()
+        }
+    }
+    file
+}
+
+test "the crash disk keeps what was flushed and tears what was not" {
+    let ops: Vec<DiskOp> = [
+        .Write { at: 0, bytes: Vec.filled(2048, 1) }, .Flush,
+        .Write { at: 1024, bytes: Vec.filled(2048, 2) },
+    ]
+    let p = Platter { safe: [], loose: [], promised: 0 }
+    for op in ops { t_advance(mut p, op) }
+    let rng = std.rand.seeded(1)
+    let mixed = false
+    for _ in 0u64..40 {
+        let file = t_crash(p, mut rng, 4)
+        assert file.view_of()[..1024].all({ b => b == 1 })
+        let kept: u64 = 0
+        for s in 2u64..4 {
+            let sector = file.view_of()[s * 512..(s + 1) * 512]
+            assert sector.all({ b => b == 1 }) || sector.all({ b => b == 2 })
+            if sector[0] == 2 { kept += 1 }
+        }
+        if kept == 1 { mixed = true }
+    }
+    assert mixed
+    assert t_crash(p, mut rng, 0) == Vec.filled(2048, 1) && t_crash(p, mut rng, 8).len() == 3072
+}
