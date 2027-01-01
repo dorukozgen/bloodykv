@@ -1,0 +1,152 @@
+/// Transactions on several threads at once, over the host's file system.
+namespace bloodykv
+
+priv const ACCOUNTS: u64 = 400
+priv const OPENING: u64 = 1000
+
+priv fn t_u64(n: u64) -> [u8; 8] {
+    let b: [u8; 8] = [0; 8]
+    std.bytes.store_u64_be_slice(mut b, 0, n)
+    b
+}
+
+priv fn t_read_u64(v: Option<[u8]>) -> u64 {
+    let .Some(b) = v else { return 0 }
+    std.bytes.load_u64_be(b, 0)
+}
+
+priv fn t_open_bank(db: Database) needs { std.sys.Fs } fails { Error } {
+    db.write { mut tx =>
+        let t = tx.create_table("accounts")?
+        for i in 0..ACCOUNTS { let _ = tx.insert(t, t_u64(i), t_u64(OPENING))? }
+    }?
+}
+
+/// Moves money between random accounts, several times in each transaction.
+priv fn t_transfers(db: Database, seed: u64, rounds: u64) -> bool needs { std.sys.Fs } {
+    let rng = std.rand.seeded(seed)
+    let done = try {
+        for round in 0..rounds {
+            let tx = db.begin_write()?
+            let moved = try {
+                let t = tx.open_table("accounts")?
+                for _ in 0u64..5 {
+                    let (from, to) = (rng.below(ACCOUNTS), rng.below(ACCOUNTS))
+                    let have = t_read_u64(tx.get(t, t_u64(from))?)
+                    let amount = rng.below(have + 1)
+                    let _ = tx.insert(t, t_u64(from), t_u64(have - amount))?
+                    let other = t_read_u64(tx.get(t, t_u64(to))?)
+                    let _ = tx.insert(t, t_u64(to), t_u64(other + amount))?
+                }
+            }
+            if moved.is_err() || rng.below(10) == 0 {
+                tx.rollback()
+            } else {
+                let _ = tx.commit_with(if round % 16 == 0 { .Immediate } else { .Deferred })?
+            }
+        }
+    }
+    done.is_ok()
+}
+
+/// Adds up all accounts again and again. Answers how many of the sums were right, and fails if
+/// time ever seemed to go backwards.
+priv fn t_audits(db: Database, rounds: u64) -> u64 needs { std.sys.Fs } {
+    let right: u64 = 0
+    let last: u64 = 0
+    for _ in 0..rounds {
+        let seen = try db.read { mut tx =>
+            let t = tx.open_table("accounts")?
+            let sum: u64 = 0
+            let n: u64 = 0
+            let all = tx.iter(t)?
+            while all.next()? is .Some(e) { sum += std.bytes.load_u64_be(e.value, 0); n += 1 }
+            (tx.version(), n, sum)
+        }
+        if seen is .Ok((version, n, sum)) && version >= last && n == ACCOUNTS && sum == ACCOUNTS * OPENING { right += 1; last = version }
+    }
+    right
+}
+
+test "readers on other threads only ever see whole transactions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bloodykv")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = Database.open(dir.join("bank.bkv"))?
+        defer { let _ = try Database.close(move db) }
+        t_open_bank(db)?
+        let (w, a, b, c, d) = all {
+            t_transfers(db, 1, 1500), t_audits(db, 800), t_audits(db, 800), t_audits(db, 800), t_audits(db, 800),
+        }
+        assert w && a == 800 && b == 800 && c == 800 && d == 800
+        let report = db.verify()?
+        assert report.entries == ACCOUNTS && db.stats()?.readers == 0
+    }
+}
+
+priv fn t_increments(db: Database, n: u64) -> bool needs { std.sys.Fs } {
+    for _ in 0..n {
+        let r = try db.write { mut tx =>
+            let t = tx.ensure_table("counters")?
+            let now = t_read_u64(tx.get(t, b"n")?)
+            let _ = tx.insert(t, b"n", t_u64(now + 1))?
+        }
+        if r.is_err() { return false }
+    }
+    true
+}
+
+test "writers on different threads take turns and lose nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bloodykv")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = Database.open(dir.join("count.bkv"))?
+        defer { let _ = try Database.close(move db) }
+        let (a, b, c, d) = all { t_increments(db, 60), t_increments(db, 60), t_increments(db, 60), t_increments(db, 60) }
+        assert a && b && c && d
+        let n = db.read { mut tx =>
+            let t = tx.open_table("counters")?
+            t_read_u64(tx.get(t, b"n")?)
+        }?
+        assert n == 240
+    }
+}
+
+priv fn t_rewrite(db: Database, rounds: u64) needs { std.sys.Fs } fails { Error } {
+    for round in 0..rounds {
+        db.write { mut tx =>
+            let t = tx.ensure_table("t")?
+            for i in 0u64..50 { let _ = tx.insert(t, t_u64(i * 7919 % 2000), t_u64(round))? }
+        }?
+    }
+}
+
+test "an old reader holds pages back, and only until it closes" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/a.bkv")?
+        defer { let _ = try Database.close(move db) }
+        t_rewrite(db, 60)?
+        let steady = db.stats()?.pages
+        t_rewrite(db, 200)?
+        assert db.stats()?.pages <= steady + 4
+
+        let old = db.begin_read()?
+        {
+            defer ReadTx.close(move old)
+            let before = db.stats()?
+            assert before.readers == 1 && before.oldest_reader == .Some(before.version)
+            t_rewrite(db, 100)?
+            let held = db.stats()?
+            assert held.pages > steady * 3 && held.pending_pages > steady * 2
+            let t = old.open_table("t")?
+            assert old.len(t)? == 50
+        }
+        t_rewrite(db, 3)?
+        let after = db.stats()?
+        // What it held was at the end of the file, so the database is as small as before.
+        assert after.readers == 0 && after.pending_pages < 40 && after.pages <= steady + 4
+        let _ = db.verify()?
+        t_rewrite(db, 200)?
+        assert db.stats()?.pages <= steady + 4
+    }
+}

@@ -1,0 +1,235 @@
+/// The public API from the outside, on the in-memory file system and on the host's. The two take
+/// different paths underneath: host mappings show later writes, in-memory ones are copies.
+namespace bloodykv
+
+priv fn t_fill(db: Database, table: str, from: u64, to: u64) needs { std.sys.Fs } fails { Error } {
+    db.write { mut tx =>
+        let t = tx.ensure_table(table)?
+        for i in from..to { let _ = tx.insert(t, "key-${1000000 + i}", "value of $i")? }
+    }?
+}
+
+priv fn t_basics(path: str) needs { std.sys.Fs } fails { Error } {
+    let db = Database.open(path)?
+    {
+        errdefer { let _ = try Database.close(move db) }
+        db.write { mut tx =>
+            let users = tx.create_table("users")?
+            assert tx.insert(users, b"user:1", b"Alice")?
+            assert tx.insert(users, b"user:2", b"Bob")?
+            assert !tx.insert(users, b"user:1", b"Alicia")?
+            assert tx.get(users, b"user:1")? == .Some(b"Alicia"[..])
+            assert tx.len(users)? == 2
+            let _ = tx.create_table("empty")?
+        }?
+        db.read { mut tx =>
+            let users = tx.open_table("users")?
+            assert tx.get(users, b"user:1")? == .Some(b"Alicia"[..]) && tx.get(users, b"user:3")? == .None
+            assert tx.contains(users, b"user:2")? && tx.len(users)? == 2
+            assert tx.table_names()? == ["empty", "users"]
+        }?
+    }
+    db.close()?
+
+    let db = Database.open_with(path, Options { create: false })?
+    defer { let _ = try Database.close(move db) }
+    db.write { mut tx =>
+        let users = tx.open_table("users")?
+        assert tx.remove(users, b"user:1")? && !tx.remove(users, b"user:1")?
+        tx.drop_table("empty")?
+    }?
+    db.read { mut tx =>
+        let users = tx.open_table("users")?
+        assert tx.len(users)? == 1 && tx.get(users, b"user:2")? == .Some(b"Bob"[..])
+        assert !tx.has_table("empty")? && tx.version() == 3
+    }?
+}
+
+test "create, change, reopen: in memory" {
+    provide { std.sys.MemFs } { t_basics("/a.bkv")? }
+}
+
+test "create, change, reopen: on the host" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodykv")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        t_basics(dir.join("a.bkv"))?
+    }
+}
+
+test "a rolled back transaction leaves nothing behind" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/a.bkv")?
+        defer { let _ = try Database.close(move db) }
+        t_fill(db, "t", 0, 500)?
+        let tx = db.begin_write()?
+        let failed = try {
+            let t = tx.open_table("t")?
+            for i in 0u64..500 { let _ = tx.insert(t, "key-${1000000 + i}", "changed")? }
+            let _ = tx.create_table("other")?
+        }
+        tx.rollback()
+        assert failed.is_ok()
+        // The same through a closure that fails.
+        let r = try db.write { mut tx =>
+            let t = tx.open_table("t")?
+            tx.clear_table(t)?
+            tx.insert_new(t, b"x", b"1")?
+            tx.insert_new(t, b"x", b"2")?
+        }
+        assert r.err() == .Some(Error.KeyExists)
+        db.read { mut tx =>
+            let t = tx.open_table("t")?
+            assert tx.len(t)? == 500 && !tx.has_table("other")? && tx.version() == 2
+            assert tx.get(t, b"key-1000007")? == .Some(b"value of 7"[..])
+        }?
+    }
+}
+
+priv fn t_isolation(path: str) needs { std.sys.Fs } fails { Error } {
+    let db = Database.open(path)?
+    defer { let _ = try Database.close(move db) }
+    t_fill(db, "t", 0, 300)?
+    let old = db.begin_read()?
+    defer ReadTx.close(move old)
+    let t = old.open_table("t")?
+    for round in 0u64..30 {
+        db.write { mut tx =>
+            let t = tx.open_table("t")?
+            for i in 0u64..300 { let _ = tx.insert(t, "key-${1000000 + i}", "round $round")? }
+        }?
+        db.read { mut tx =>
+            let t = tx.open_table("t")?
+            let want = "round $round"
+            assert tx.get(t, b"key-1000123")? is .Some(v) && v.eq(want)
+        }?
+        assert old.get(t, b"key-1000123")? == .Some(b"value of 123"[..])
+    }
+    assert t_count(old, t)? == 300
+}
+
+priv fn t_count(tx: ReadTx, t: Table) -> u64 fails { Error } {
+    let n: u64 = 0
+    let all = tx.iter(t)?
+    while all.next()? is .Some(e) {
+        assert e.value.eq("value of $n")
+        n += 1
+    }
+    n
+}
+
+test "a reader keeps its snapshot while writers go on: in memory" {
+    provide { std.sys.MemFs } { t_isolation("/a.bkv")? }
+}
+
+test "a reader keeps its snapshot while writers go on: on the host" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodykv")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        t_isolation(dir.join("a.bkv"))?
+    }
+}
+
+test "ranges and prefixes, from both ends" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/a.bkv")?
+        defer { let _ = try Database.close(move db) }
+        t_fill(db, "t", 0, 1000)?
+        db.read { mut tx =>
+            let t = tx.open_table("t")?
+            let r = tx.range(t, .Included { key: b"key-1000010" }, .Excluded { key: b"key-1000020" })?
+            let n: u64 = 10
+            while r.next()? is .Some(e) { assert e.key.eq("key-${1000000 + n}"); n += 1 }
+            assert n == 20 && r.next()?.is_none() && r.next_back()?.is_none()
+
+            let r = tx.range(t, .Excluded { key: b"key-1000010" }, .Included { key: b"key-1000020" })?
+            let n: u64 = 20
+            while r.next_back()? is .Some(e) { assert e.key.eq("key-${1000000 + n}"); n -= 1 }
+            assert n == 10
+
+            // Meeting in the middle returns every entry once.
+            let r = tx.prefix(t, b"key-10005")?
+            let (low, high) = (500u64, 599u64)
+            loop {
+                if r.next()? is .Some(e) { assert e.key.eq("key-${1000000 + low}"); low += 1 } else { break }
+                if r.next_back()? is .Some(e) { assert e.key.eq("key-${1000000 + high}"); high -= 1 } else { break }
+            }
+            assert low == 550 && high == 549
+
+            let none = tx.range(t, .Included { key: b"z" }, .Included { key: b"a" })?
+            assert none.next()?.is_none()
+            let none = tx.range(t, .Excluded { key: b"key-1000010" }, .Included { key: b"key-1000010" })?
+            assert none.next()?.is_none() && none.next_back()?.is_none()
+            let one = tx.range(t, .Included { key: b"key-1000010" }, .Included { key: b"key-1000010" })?
+            assert one.next()?.is_some() && one.next()?.is_none()
+            let past = tx.prefix(t, b"key-2")?
+            assert past.next()?.is_none() && past.next_back()?.is_none()
+            let last = tx.iter(t)?
+            assert last.next_back()? is .Some(e) && e.key.eq(b"key-1000999")
+        }?
+    }
+}
+
+test "a prefix of the highest bytes runs to the end of the table" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/a.bkv")?
+        defer { let _ = try Database.close(move db) }
+        db.write { mut tx =>
+            let t = tx.create_table("t")?
+            for k in [[1u8, 255, 255], [2, 0, 0], [255, 255, 0], [255, 255, 255]] { let _ = tx.insert(t, k, [])? }
+            let r = tx.prefix(t, [255, 255])?
+            assert r.next()?.is_some() && r.next()?.is_some() && r.next()?.is_none()
+            let r = tx.prefix(t, [1, 255])?
+            assert r.next()?.is_some() && r.next()?.is_none()
+            let r = tx.prefix(t, [])?
+            assert r.next()?.is_some() && r.next_back()?.is_some()
+        }?
+    }
+}
+
+/// The failure of an open that should not have worked.
+priv fn t_refused(move r: Result<Database, Error>) -> Option<Error> needs { std.sys.Fs } {
+    match move r {
+        .Ok(db) => { let _ = try Database.close(move db); .None }
+        .Err(e) => .Some(e)
+    }
+}
+
+priv fn t_no_writer(move r: Result<WriteTx, Error>) -> Option<Error> needs { std.sys.Fs } {
+    match move r {
+        .Ok(tx) => { WriteTx.rollback(move tx); .None }
+        .Err(e) => .Some(e)
+    }
+}
+
+test "mistakes are told apart and change nothing" {
+    provide { std.sys.MemFs } {
+        assert t_refused(try Database.open_with("/none.bkv", Options { create: false })) == .Some(Error.NotFound)
+        assert t_refused(try Database.open_with("/a.bkv", Options { page_size: 5000 })) == .Some(Error.InvalidPageSize { found: 5000 })
+        std.sys.Fs.write("/text", std.bytes.of_str("not a database at all"))?
+        assert t_refused(try Database.open("/text")) == .Some(Error.NotADatabase)
+        assert std.sys.Fs.read_text("/text")? == "not a database at all"
+
+        let db = Database.create("/a.bkv", Options {})?
+        defer { let _ = try Database.close(move db) }
+        assert t_refused(try Database.create("/a.bkv", Options {})) == .Some(Error.Exists)
+        assert t_refused(try Database.open("/a.bkv")) == .Some(Error.Locked)
+        let stale = db.read { mut tx => (try tx.open_table("t")).err() }?
+        assert stale == .Some(Error.TableNotFound)
+
+        let tx = db.begin_write()?
+        defer WriteTx.rollback(move tx)
+        assert t_no_writer(try db.try_begin_write()) == .Some(Error.WriterActive)
+        let t = tx.create_table("t")?
+        assert (try tx.create_table("t")).err() == .Some(Error.TableExists)
+        assert (try tx.create_table("")).err() == .Some(Error.InvalidTableName)
+        let long: Vec<u8> = Vec.filled(max_key_len(4096) + 1, 1)
+        assert (try tx.insert(t, long, [])).err() == .Some(Error.KeyTooLarge { len: 989, max: 988 })
+        assert tx.insert(t, long.view_of()[1..], [])? && tx.len(t)? == 1
+        assert !tx.update(t, b"absent", b"x")? && tx.len(t)? == 1
+        tx.drop_table("t")?
+        assert (try tx.insert(t, b"k", b"v")).err() == .Some(Error.StaleTable)
+        let again = tx.create_table("t")?
+        assert tx.insert(again, b"k", b"v")? && (try tx.len(t)).err() == .Some(Error.StaleTable)
+    }
+}
