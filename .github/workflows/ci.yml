@@ -21,7 +21,7 @@ env:
 jobs:
   test:
     name: ${{ matrix.name }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.os || 'ubuntu-24.04' }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -41,11 +41,18 @@ jobs:
             run: python3 tests/mutants.py
           - name: Another reader of the file format agrees
             run: python3 tests/format.py
+          - name: Tests, Linux on arm64
+            os: ubuntu-24.04-arm
+            run: blood test && python3 tests/format.py
+          - name: Tests, macOS on arm64
+            os: macos-15
+            run: blood test && python3 tests/format.py
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Install Clang
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends clang lld
