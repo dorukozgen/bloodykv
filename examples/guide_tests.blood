@@ -56,3 +56,25 @@ test "transactions in the guide" {
         assert db.stats()?.readers == 0
     }
 }
+
+test "ranges and durability in the README" {
+    provide { std.sys.MemFs } {
+        let db = bloodykv.Database.open("/app.bkv")?
+        defer { let _ = try bloodykv.Database.close(move db) }
+        db.write { mut tx =>
+            let t = tx.create_table("orders")?
+            for day in ["2027-01-02", "2027-01-30", "2027-02-01"] { let _ = tx.insert(t, day, b"1")? }
+        }?
+        let found: Vec<str> = []
+        db.read { mut tx =>
+            let orders = tx.open_table("orders")?
+            let january = tx.prefix(orders, b"2027-01-")?
+            while january.next()? is .Some(order) { found.push(std.text.from_utf8_lossy(order.key)) }
+            let before = tx.range(orders, .Unbounded, .Excluded { key: b"2027-02-" })?
+            if before.next_back()? is .Some(order) { found.push(std.text.from_utf8_lossy(order.key)) }
+        }?
+        assert found == ["2027-01-02", "2027-01-30", "2027-01-30"]
+        let tx = db.begin_write()?
+        let _ = tx.commit_with(.SingleFlush)?
+    }
+}
