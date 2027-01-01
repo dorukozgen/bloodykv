@@ -71,6 +71,7 @@ pub fn ReadTx.get(tx: ReadTx, table: Table, key: [u8]) -> Option<[u8]> from { tx
     tree_get(tx, read_tree(tx, table)?, key)?
 }
 
+/// Whether the table has an entry for `key`.
 pub fn ReadTx.contains(tx: ReadTx, table: Table, key: [u8]) -> bool fails { Error } {
     tree_contains(tx, read_tree(tx, table)?, key)?
 }

@@ -55,6 +55,7 @@ pub struct Report {
     pub unused_pages: u64
 }
 
+/// How the database uses its file as of the newest commit. Takes no transaction and reads no pages.
 pub fn Database.stats(db: Database) -> Stats needs { std.sys.Fs } fails { Error } {
     let file_bytes = db.inner.with { i => try file_size(i.file) }?
     db.inner.with { i =>

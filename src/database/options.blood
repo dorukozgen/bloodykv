@@ -9,6 +9,7 @@ pub struct Options {
     /// The page size for a database being created: a power of two from [[MIN_PAGE_SIZE]] to
     /// [[MAX_PAGE_SIZE]]. An existing database keeps the one it has.
     pub page_size: u64 = DEFAULT_PAGE_SIZE
+    /// How often the checksum of a page is checked when it is read.
     pub verify_reads: VerifyReads = .FirstUse
     /// How many bytes of changed pages a write transaction keeps in memory before it starts
     /// writing them to the file ahead of its commit.

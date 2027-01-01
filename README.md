@@ -54,7 +54,8 @@ db.read { mut tx =>
 ```
 
 The [guide](docs/guide.md) covers the rest: explicit transactions, savepoints, durability, errors
-and what to watch out for. [`examples/`](examples/) has complete programs.
+and what to watch out for. The [API reference](docs/api.md) lists every function and type, and
+[`examples/`](examples/) has complete programs.
 
 ## How fast it is
 
@@ -93,6 +94,7 @@ blood lint
 python3 tests/mutants.py
 python3 tests/format.py
 python3 tests/kill.py
+python3 tools/api.py                 # after changing something public
 ```
 
 - [ARCHITECTURE.md](ARCHITECTURE.md): how it works and why it is safe

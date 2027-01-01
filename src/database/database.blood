@@ -16,6 +16,8 @@ pub fn Database.create(path: str, options: Options) -> Database needs { std.sys.
     open_file(path, .ReadWriteCreateNew, options)?
 }
 
+/// Opens the database at `path` as `options` say. Fails `NotFound` if there is none and it may not be
+/// created.
 pub fn Database.open_with(path: str, options: Options) -> Database needs { std.sys.Fs } fails { Error } {
     open_file(path, if options.create { .ReadWriteCreate } else { .ReadWrite }, options)?
 }
