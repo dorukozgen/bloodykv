@@ -58,7 +58,7 @@ lose or damage data stops everything else.
 ## Phase 6: performance
 
 - [ ] A benchmark suite that runs the same workloads on other engines:
-      [benchmarks/README.md](benchmarks/README.md).
+      `benchmarks/README.md`.
 - [ ] Commits with a single flush, as an option. Recovery would check the pages the newest commit
       wrote, which the free-space log lists.
 - [ ] Loading sorted data straight into full pages.
