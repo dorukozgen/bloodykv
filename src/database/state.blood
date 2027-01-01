@@ -1,0 +1,154 @@
+/// What the handles and transactions of one open database share, and who may touch what.
+///
+/// - `file` is used by anyone, without a lock: reads and writes name their own offsets.
+/// - `state` is behind a mutex held for a few instructions at a time: beginning or ending a
+///   transaction, and publishing a commit. Nothing reads a page while holding it.
+/// - The writer's state is moved out of `state` by the one write transaction that runs and moved
+///   back when it ends, so it needs no lock of its own. `gate` queues the others.
+namespace bloodykv
+
+/// The newest commit, as a transaction that begins now sees it.
+@derive(Copy)
+priv struct Snapshot { txn: u64, page_count: u64, catalog: Tree }
+
+/// How many read transactions are on one snapshot.
+@derive(Copy)
+priv struct Reading { txn: u64, count: u64 }
+
+/// What a write transaction takes along and hands back.
+priv struct Writer {
+    space: Space
+    frames: Frames
+    file_len: u64
+    /// The meta slot the next durable commit overwrites.
+    slot: u64
+    /// The newest transaction on disk.
+    durable: u64
+    /// The transaction in the slot about to be overwritten. Until it is, a crash can bring its
+    /// snapshot back, so no page of it may be reused.
+    settled: u64
+    /// How many pages the snapshots of `durable` and `settled` count. The file never gets
+    /// shorter than either, even where the newest commit gave up pages at its end.
+    durable_pages: u64
+    settled_pages: u64
+}
+
+priv struct State {
+    live: Snapshot
+    readings: Vec<Reading>
+    /// Mappings left by finished transactions, newest last.
+    idle: Vec<Pages>
+    seen: Shared<Seen>
+    writer: Option<Writer>
+    usage: SpaceUsage
+    /// Set when a commit failed half way. Nothing may be written after that.
+    poisoned: bool
+    /// Tells the table handles of different transactions apart.
+    next_tx: u64
+}
+
+priv struct Inner {
+    file: std.os.Fd
+    traits: FileTraits
+    page_size: u64
+    options: Options
+    gate: std.sync.Semaphore
+    state: std.sync.Mutex<State>
+}
+
+/// Mappings kept for reuse. Each costs address space and page tables, not memory for pages.
+priv const IDLE_LIMIT: u64 = 64
+
+/// How the file's pages were used as of the last commit.
+@derive(Copy, Eq, Show)
+priv struct SpaceUsage { free: u64, pending: u64, log: u64 }
+
+priv fn space_usage(s: Space) -> SpaceUsage {
+    let pending: u64 = 0
+    for batch in s.pending { pending += runs_pages(batch.runs) }
+    SpaceUsage { free: s.free.count, pending, log: s.chain.len() }
+}
+
+/// The oldest snapshot a read transaction is on.
+@inline
+priv fn oldest_reading(s: State) -> Option<u64> {
+    if s.readings.is_empty() { .None } else { .Some(s.readings[0].txn) }
+}
+
+/// Snapshots only get newer, so the list stays sorted by adding at its end.
+priv fn reading_begin(mut s: State, txn: u64) {
+    let n = s.readings.len()
+    if n > 0 && s.readings[n - 1].txn == txn {
+        s.readings[n - 1].count += 1
+    } else {
+        s.readings.push(Reading { txn, count: 1 })
+    }
+}
+
+priv fn reading_end(mut s: State, txn: u64) {
+    for i in 0..s.readings.len() {
+        if s.readings[i].txn == txn {
+            s.readings[i].count -= 1
+            if s.readings[i].count == 0 { let _ = s.readings.remove(i) ?? Reading { txn: 0, count: 0 } }
+            return
+        }
+    }
+}
+
+/// A mapping for reading snapshot `live`, from the idle ones if one will do.
+priv fn inner_pages(i: Inner, mut s: State) -> Pages needs { std.sys.Fs } fails { Error } {
+    let live = s.live
+    while (try s.idle.pop_linear()) is .Ok(p) {
+        if p.map.len() >= live.page_count * i.page_size && (i.traits.live_maps || p.as_of >= live.txn) {
+            return pages_for(move p, s.seen.share(), live)
+        }
+        // Too short or too old, and whatever else is idle is older still.
+        pages_close(move p)
+    }
+    let map = file_map(i.file)?
+    if map.len() < live.page_count * i.page_size {
+        unmap(move map)
+        fail corrupt(0, .Truncated)
+    }
+    Pages {
+        map, seen: s.seen.share(), page_size: i.page_size, page_count: live.page_count,
+        verify: i.options.verify_reads, as_of: live.txn,
+    }
+}
+
+/// What a write transaction starts from.
+priv struct WriteBegun {
+    pages: Pages
+    writer: Writer
+    live: Snapshot
+    id: u64
+    /// Pages retired up to this transaction are out of reach for everyone.
+    horizon: u64
+}
+
+priv fn state_begin_write(i: Inner, mut s: State) -> WriteBegun needs { std.sys.Fs } fails { Error } {
+    if s.poisoned { fail Error.Poisoned }
+    let pages = inner_pages(i, mut s)?
+    match s.writer.take() {
+        .Some(writer) => {
+            s.next_tx += 1
+            let horizon = std.num.min(writer.settled, oldest_reading(s) ?? writer.settled)
+            WriteBegun { pages, writer, live: s.live, id: s.next_tx, horizon }
+        }
+        // Only a writer that never came back leaves nothing here.
+        .None => {
+            pages_close(move pages)
+            fail Error.Poisoned
+        }
+    }
+}
+
+priv fn pages_for(move p: Pages, move seen: Shared<Seen>, live: Snapshot) -> Pages {
+    let Pages { map, seen: old, page_size, verify, as_of, .. } = move p
+    old.release()
+    Pages { map, seen, page_size, page_count: live.page_count, verify, as_of }
+}
+
+priv fn state_idle(mut s: State, move p: Pages) {
+    if s.idle.len() < IDLE_LIMIT { s.idle.push_linear(move p) } else { pages_close(move p) }
+}

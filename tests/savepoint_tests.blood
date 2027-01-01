@@ -1,0 +1,100 @@
+/// Savepoints, and transactions larger than the memory they may use.
+namespace bloodykv
+
+test "a savepoint brings back the trees, the handles and the space" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/a.bkv")?
+        defer { let _ = try Database.close(move db) }
+        db.write { mut tx =>
+            let t = tx.create_table("t")?
+            let _ = tx.insert(t, b"a", b"1")?
+            let first = tx.savepoint()?
+            let _ = tx.insert(t, b"a", b"2")?
+            let _ = tx.insert(t, b"b", b"2")?
+            let u = tx.create_table("u")?
+            let _ = tx.insert(u, b"x", b"y")?
+            let second = tx.savepoint()?
+            tx.drop_table("t")?
+            assert (try tx.get(t, b"a")).is_err()
+            tx.restore(second)?
+            assert tx.get(t, b"a")? == .Some(b"2"[..]) && tx.len(t)? == 2 && tx.len(u)? == 1
+            tx.restore(first)?
+            assert tx.get(t, b"a")? == .Some(b"1"[..]) && tx.len(t)? == 1 && !tx.has_table("u")?
+            assert (try tx.len(u)) == .Err(Error.StaleTable)
+            assert (try tx.restore(second)) == .Err(Error.StaleSavepoint)
+            // A table opened after going back does not wake up the old handle.
+            let again = tx.create_table("u")?
+            assert tx.len(again)? == 0 && (try tx.len(u)) == .Err(Error.StaleTable)
+            tx.restore(first)?
+            let _ = tx.insert(t, b"c", b"3")?
+        }?
+        db.read { mut tx =>
+            let t = tx.open_table("t")?
+            assert tx.len(t)? == 2 && tx.get(t, b"c")? == .Some(b"3"[..]) && tx.table_names()? == ["t"]
+        }?
+        let _ = db.verify()?
+    }
+}
+
+/// Random changes, savepoints and returns to them within one transaction.
+priv fn t_wander(mut tx: WriteTx, mut now: T_World, mut rng: std.rand.Rng) needs { std.sys.Fs } fails { Error } {
+    let marks: Vec<(Savepoint, T_World)> = []
+    for _ in 0u64..12 {
+        t_change(mut tx, mut now, mut rng, T_Shape { keys: 300, steps: 30, long_in: 10 })?
+        match rng.below(4) {
+            0 => marks.push((tx.savepoint()?, now.clone()))
+            1 if marks.len() > 0 => {
+                let i = rng.below(marks.len())
+                tx.restore(marks[i].0)?
+                now = marks[i].1.clone()
+                marks.truncate(i + 1)
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Twelve such transactions, on a tiny memory budget or a large one.
+priv fn t_savepoint_run(seed: u64, budget: u64) needs { std.sys.Fs } fails { Error } {
+    let rng = std.rand.seeded(seed)
+    let db = Database.open_with("/a.bkv", Options { max_dirty_bytes: budget })?
+    defer { let _ = try Database.close(move db) }
+    let world = t_world()
+    for _ in 0u64..12 {
+        let now = world.clone()
+        let tx = db.begin_write()?
+        let wandered = try t_wander(mut tx, mut now, mut rng)
+        if rng.below(4) == 0 { tx.rollback() } else { let _ = tx.commit()?; world = now }
+        assert wandered.is_ok()
+        let _ = db.verify()?
+        t_assert_world(db, world)?
+    }
+}
+
+test "random savepoints match the reference" (seed: u64) {
+    provide { std.sys.MemFs } { t_savepoint_run(seed, 67108864)? }
+}
+
+test "random savepoints match the reference with little memory" (seed: u64) {
+    provide { std.sys.MemFs } { t_savepoint_run(seed + 40, 16384)? }
+}
+
+test "a transaction far larger than its memory budget" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodykv")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = Database.open_with(dir.join("big.bkv"), Options { max_dirty_bytes: 262144 })?
+        defer { let _ = try Database.close(move db) }
+        db.write { mut tx =>
+            let t = tx.create_table("t")?
+            for i in 0u64..60000 { let _ = tx.insert(t, t_u64(std.hash.mix64(i)), "value $i")? }
+            // Written pages are read back from the file, and changed again.
+            for i in 0u64..60000 {
+                if i % 3 == 0 { assert tx.remove(t, t_u64(std.hash.mix64(i)))? }
+            }
+            assert tx.len(t)? == 40000
+        }?
+        let report = db.verify()?
+        assert report.entries == 40000
+    }
+}

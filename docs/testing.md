@@ -1,0 +1,100 @@
+# Testing
+
+```sh
+blood test                                   # everything, about ten seconds
+blood test -k "power loss" --seeds 200       # one group of tests, with more histories
+blood test --release                         # the optimized build
+python3 tests/mutants.py                     # do the tests notice a broken engine?
+```
+
+Tests whose name ends in random histories take a seed. By default they run with seeds 0 to 7; a
+failure prints the seed, and the same seed always does the same thing.
+
+## What is tested, and how
+
+**Pages, runs, the allocator, the log** (`src/**/*_tests.blood`). Each is compared with a plain
+model over random operations. Every byte of a page is corrupted in turn to show that the layout
+check reports damage instead of trapping.
+
+**The tree** (`src/btree/tree_tests.blood`). Random inserts, updates and removals with four kinds
+of keys (short, with shared prefixes, close to the size limit, arbitrary bytes) against a sorted
+list. After each round the whole tree is walked and every [invariant](../ARCHITECTURE.md#invariants)
+checked, in memory and after committing it to a file.
+
+**The API** (`tests/database_tests.blood`, `tests/savepoint_tests.blood`). On the in-memory file
+system and on the host's, because mappings behave differently on the two.
+
+**Threads** (`tests/concurrency_tests.blood`). Readers on four threads add up the accounts of a bank
+while a writer moves money between them. Every sum must be right, and no reader may see time go
+backwards.
+
+**Power loss** (`tests/crash_tests.blood`). See below.
+
+**Failing disks** (`tests/fault_tests.blood`). Every write, resize and flush of a random history
+fails once, in a run of its own, with an I/O error and with a full disk. The error must tell the
+truth: whether the transaction is stored, whether the handle can go on, and what a reopened
+database holds.
+
+**Damaged files** (`tests/corruption_tests.blood`). Bits flipped all over a file, pages replaced by
+what they held one commit earlier, as after a lost write, and files cut short. Each must be
+reported, with the right page, or be in a place that means nothing. Damage in one table must not
+keep another from being read.
+
+**The protocol** (`tests/protocol_tests.blood`). A model of the commit protocol and of the rule for
+reusing pages, with a reader, deferred commits, transactions given up half way, and a crash at any
+point with every subset of unflushed writes. It is small enough to go through all of the 62,573
+states it can reach. Six ways of getting the protocol wrong are checked to be caught.
+
+## Power loss
+
+`tests/crash_disk_tests.blood` puts a layer between the engine and the file system that records
+every write, resize and flush, in order. From that record it can put together any file a power loss
+could have left behind:
+
+- what came before the last flush is there;
+- of what came after it, each 512-byte sector may be there or not, independently of all others;
+- the same goes for changes to the length of the file.
+
+The test runs a random history of transactions, and then, after every recorded operation, makes
+several such files: one that lost everything it could, one that lost nothing, and two that lost a
+random part. Each must
+
+1. open;
+2. pass `Database.verify`, which reads every page;
+3. hold exactly one of the states the history went through, compared entry by entry;
+4. not be older than the last commit that was promised to be durable;
+5. go on: three more transactions, then verify and compare again.
+
+Some of the files are crashed a second time while recovering from the first. A third of them lose
+the newest commit record as well, as a failing medium might, and must then open at the commit
+before it.
+
+There are four kinds of histories. Short ones are crashed after every single operation. Long ones,
+in which the free-space log outgrows the meta slot and restarts from a checkpoint, are sampled.
+
+## Do the tests notice?
+
+A test that cannot fail proves nothing. `tests/mutants.py` breaks the engine on purpose, one rule at
+a time, in a copy of the repository, and runs the tests that should object:
+
+| Broken rule | Noticed by |
+|---|---|
+| No flush before the commit record | power loss |
+| No flush after it | power loss |
+| The commit record's checksum is not checked | power loss |
+| Pages reused one commit too early | power loss, when the newest record is lost too |
+| Pages reused while a reader needs them | the isolation test |
+| The file cut shorter than the older record says | power loss, when the newest record is lost too |
+| The checksum bits of references ignored | the lost write test |
+| Page checksums ignored | the flipped bit test |
+| Cells moved between nodes without checking that they fit | the tree tests |
+
+The third and the fourth got past the first version of the crash tests: no commit record in it was
+longer than a sector, so none was ever torn, and it never lost a record that had been flushed.
+
+## What is not covered
+
+- Real power failures. The model is stricter than most disks, but it is a model. Pulling the plug on
+  real hardware is part of what has to happen before anyone should call this ready for production.
+- Files larger than memory, and runs of days instead of minutes.
+- Systems other than Linux on x86-64.

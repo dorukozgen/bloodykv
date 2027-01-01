@@ -1,0 +1,38 @@
+/// Choices made when a database is opened, when a transaction commits, and when a range is read.
+namespace bloodykv
+
+/// How to open a database.
+@derive(Copy)
+pub struct Options {
+    /// Create the database when there is no file at the path.
+    pub create: bool = true
+    /// The page size for a database being created: a power of two from [[MIN_PAGE_SIZE]] to
+    /// [[MAX_PAGE_SIZE]]. An existing database keeps the one it has.
+    pub page_size: u64 = DEFAULT_PAGE_SIZE
+    pub verify_reads: VerifyReads = .FirstUse
+    /// How many bytes of changed pages a write transaction keeps in memory before it starts
+    /// writing them to the file ahead of its commit.
+    pub max_dirty_bytes: u64 = 268_435_456
+}
+
+/// What a commit promises when it returns.
+@derive(Copy, Eq, Show)
+pub enum Durability {
+    /// The transaction survives a crash or a power loss.
+    Immediate
+    /// The transaction is visible to everyone who begins after it, and survives this process, but
+    /// a power loss may take the database back to its last immediate commit. The next immediate
+    /// commit, [[Database.sync]] or [[Database.close]] makes it durable.
+    Deferred
+}
+
+/// One end of a range of keys.
+@derive(Copy)
+pub enum Bound {
+    /// Every key from, or up to, the end of the table.
+    Unbounded
+    /// This key and those on the near side of it.
+    Included { key: [u8] }
+    /// Only the keys on the near side of this one.
+    Excluded { key: [u8] }
+}

@@ -16,6 +16,7 @@ writer, and a commit becomes visible atomically or not at all.
 - [FORMAT.md](FORMAT.md): every byte of the file
 - [ROADMAP.md](ROADMAP.md): what is done, what is next, and what it takes
 - [docs/decisions.md](docs/decisions.md): what was decided, and instead of what
+- [docs/testing.md](docs/testing.md): how it is tested, and what is not covered
 - [docs/blood.md](docs/blood.md): what the language offers and where it limits us
 
 ## License

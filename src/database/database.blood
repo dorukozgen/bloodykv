@@ -1,0 +1,142 @@
+/// An open database: the handle applications hold, and how it is opened, shared and closed.
+namespace bloodykv
+
+/// A handle to an open database. Handles may be shared with other tasks by reference or with
+/// [[Database.share]], and transactions keep the database open on their own, so handles and
+/// transactions can be closed in any order. Forgetting to close one does not compile.
+pub struct Database { priv inner: Shared<Inner> }
+
+/// Opens the database at `path`, creating it if there is none.
+pub fn Database.open(path: str) -> Database needs { std.sys.Fs } fails { Error } {
+    Database.open_with(path, Options {})?
+}
+
+/// Creates a database at `path`, where nothing may stand yet.
+pub fn Database.create(path: str, options: Options) -> Database needs { std.sys.Fs } fails { Error } {
+    open_file(path, .ReadWriteCreateNew, options)?
+}
+
+pub fn Database.open_with(path: str, options: Options) -> Database needs { std.sys.Fs } fails { Error } {
+    open_file(path, if options.create { .ReadWriteCreate } else { .ReadWrite }, options)?
+}
+
+/// Another handle to the same database.
+pub fn Database.share(db: Database) -> Database { Database { inner: db.inner.share() } }
+
+/// Makes deferred commits durable and lets go of this handle. The file itself closes when the
+/// last handle and the last transaction are gone.
+pub fn Database.close(move db: Database) needs { std.sys.Fs } fails { Error } {
+    let synced = try db.sync()
+    let Database { inner } = move db
+    inner_release(move inner)
+    match synced {
+        .Ok(_) => ()
+        // A poisoned handle has nothing left to lose: what it committed durably is on disk.
+        .Err(.Poisoned) => ()
+        .Err(e) => fail e
+    }
+}
+
+/// Begins a read transaction on the newest commit. It never waits for a writer, and sees the
+/// same data until it is closed, whatever is committed meanwhile.
+pub fn Database.begin_read(db: Database) -> ReadTx needs { std.sys.Fs } fails { Error } {
+    let begun = db.inner.with { i =>
+        i.state.with { mut s =>
+            let pages = try inner_pages(i, mut s)
+            if pages.is_ok() {
+                reading_begin(mut s, s.live.txn)
+                s.next_tx += 1
+            }
+            (pages, s.live, s.next_tx)
+        }
+    }
+    let (pages, live, id) = move begun
+    match move pages {
+        .Ok(p) => ReadTx { inner: db.inner.share(), pages: p, live, id, tables: [] }
+        .Err(e) => fail e
+    }
+}
+
+/// Begins the write transaction, waiting for a running one to end. A task that begins a second
+/// one while holding the first waits for itself: forever.
+pub fn Database.begin_write(db: Database) -> WriteTx needs { std.sys.Fs } fails { Error } {
+    db.inner.with { i => i.gate.acquire(1) }
+    begin_write_held(db)?
+}
+
+/// Begins the write transaction, or fails `WriterActive` if one is running.
+pub fn Database.try_begin_write(db: Database) -> WriteTx needs { std.sys.Fs } fails { Error } {
+    if !db.inner.with({ i => i.gate.try_acquire(1) }) { fail Error.WriterActive }
+    begin_write_held(db)?
+}
+
+/// Begins the write transaction with the gate already passed.
+priv fn begin_write_held(db: Database) -> WriteTx needs { std.sys.Fs } fails { Error } {
+    let begun = db.inner.with { i =>
+        let got = i.state.with { mut s => try state_begin_write(i, mut s) }
+        if got.is_err() { i.gate.release(1) }
+        got
+    }
+    let b = match move begun { .Ok(b) => b, .Err(e) => fail e }
+    let WriteBegun { pages, writer, live, id, horizon } = move b
+    let tx = write_tx_new(db.inner.share(), move pages, move writer, live, id)
+    let reclaimed = try space_reclaim(mut tx.work.space, horizon)
+    if reclaimed is .Err(e) {
+        tx_end(move tx, true)
+        fail e
+    }
+    tx
+}
+
+/// Runs `body` in a read transaction and closes it afterwards, whatever happens.
+pub fn Database.read<R>(db: Database, body: (mut ReadTx) -> R from { body } fails E) -> R needs { std.sys.Fs } fails { Error, E } {
+    let tx = db.begin_read()?
+    defer ReadTx.close(move tx)
+    body(mut tx)?
+}
+
+/// Runs `body` in a write transaction, commits it if `body` returns and rolls it back if `body`
+/// fails.
+pub fn Database.write<R>(db: Database, body: (mut WriteTx) -> R from { body } fails E) -> R needs { std.sys.Fs } fails { Error, E } {
+    let tx = db.begin_write()?
+    let out = {
+        errdefer WriteTx.rollback(move tx)
+        body(mut tx)?
+    }
+    let _ = tx.commit()?
+    out
+}
+
+/// Makes every deferred commit durable. Waits for a running write transaction to end.
+pub fn Database.sync(db: Database) needs { std.sys.Fs } fails { Error } {
+    if !db.inner.with({ i => i.state.with { mut s => s.poisoned || behind(s) } }) { return }
+    let tx = db.begin_write()?
+    let _ = tx.commit()?
+}
+
+/// Whether the newest commit is not on disk yet, as far as can be told from here.
+priv fn behind(s: State) -> bool {
+    match s.writer {
+        .Some(w) => w.durable < s.live.txn
+        .None => true
+    }
+}
+
+/// Lets go of one reference to the shared state and closes the file with the last.
+priv fn inner_release(move inner: Shared<Inner>) needs { std.sys.Fs } {
+    inner.release_with { move i => inner_close(move i) }
+}
+
+/// Nobody can fail here: everything durable already is, and the rest is tidying.
+priv fn inner_close(move i: Inner) needs { std.sys.Fs } {
+    let Inner { file, page_size, state, .. } = move i
+    let State { idle, seen, writer, live, poisoned, .. } = std.sync.Mutex.into_inner(move state)
+    idle.drain_with { move p => pages_close(move p) }
+    seen.release()
+    // Growth ahead of need is for open databases. Nothing maps the file any more.
+    if writer is .Some(w) && !poisoned && w.durable == live.txn {
+        let need = std.num.max(w.durable_pages, w.settled_pages) * page_size
+        if w.file_len > need { let _ = try file_resize(file, need) }
+    }
+    std.sys.Fs.close_quiet(move file)
+}

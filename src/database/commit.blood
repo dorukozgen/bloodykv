@@ -1,0 +1,244 @@
+/// Commits: writing a transaction's pages, making them durable and publishing the result.
+///
+/// An immediate commit takes these steps, and a crash after any of them leaves the file at the
+/// last commit whose record is complete:
+///
+/// 1. Write every new page, into places no needed snapshot can reach.
+/// 2. Barrier: nothing after this may reach the medium before what came ahead of it.
+/// 3. Write the commit record into the older of the two meta slots.
+/// 4. Flush: the commit is durable from here on.
+/// 5. Publish: transactions that begin from now on see it.
+///
+/// Until step 3 the transaction can still be given up without a trace. A failure in step 2 means
+/// the system may have dropped pages it had accepted, so the handle stops writing. A failure in
+/// steps 3 and 4 leaves open whether the record reached the disk: that is `CommitUnknown`, and
+/// reopening the database settles it.
+namespace bloodykv
+
+/// Consecutive pages are gathered into writes of up to this many bytes.
+priv const GATHER: u64 = 1_048_576
+
+/// Why a commit did not go through, and whether the handle may go on writing.
+@derive(Copy)
+priv struct NotStored { error: Error, poison: bool }
+
+/// Makes the transaction's changes durable and visible, all at once. Answers the number of the
+/// commit, or that of the commit it built on if there was nothing to store.
+pub fn WriteTx.commit(move tx: WriteTx) -> u64 needs { std.sys.Fs } fails { Error } {
+    WriteTx.commit_with(move tx, .Immediate)?
+}
+
+/// [[WriteTx.commit]] with a choice of when the changes have to be durable.
+pub fn WriteTx.commit_with(move tx: WriteTx, how: Durability) -> u64 needs { std.sys.Fs } fails { Error } {
+    match (try tx_store(mut tx, how)) {
+        .Ok(stored) => {
+            let version = tx.live.txn
+            tx_end(move tx, !stored)
+            version
+        }
+        .Err(NotStored { error, poison }) => {
+            if poison { tx.inner.with { i => i.state.with { mut s => s.poisoned = true } } }
+            tx_end(move tx, true)
+            fail error
+        }
+    }
+}
+
+/// Ends a transaction: puts the allocator back where it was if its changes were not stored, and
+/// hands the writer's state to whoever writes next.
+priv fn tx_end(move tx: WriteTx, abandon: bool) needs { std.sys.Fs } {
+    let WriteTx { inner, work, slot, durable, settled, durable_pages, settled_pages, file_len, .. } = move tx
+    let Work { base, frames, space, claims, .. } = move work
+    let sound = true
+    if abandon { sound = (try space_abandon(mut space, move claims)).is_ok() }
+    frames_reset(mut frames)
+    let writer: Option<Writer> = .Some(Writer {
+        space, frames, file_len, slot, durable, settled, durable_pages, settled_pages,
+    })
+    let back: Option<Pages> = .Some(move base)
+    inner.with { i =>
+        i.state.with { mut s =>
+            s.writer = writer.take()
+            // An allocator that lost count of a page must not hand out another.
+            if !sound { s.poisoned = true }
+            if back.take() is .Some(p) { state_idle(mut s, move p) }
+        }
+        i.gate.release(1)
+    }
+    if move back is .Some(p) { pages_close(move p) }
+    inner_release(move inner)
+}
+
+/// Stores the transaction and answers whether there was anything to store.
+priv fn tx_store(mut tx: WriteTx, how: Durability) -> bool needs { std.sys.Fs } fails { NotStored } {
+    let out: Vec<Outgoing> = []
+    let prepared = try tx_prepare(mut tx, mut out)
+    let plan = match move prepared {
+        .Err(error) => fail NotStored { error, poison: false }
+        .Ok(.Some(plan)) => plan
+        .Ok(.None) => {
+            // Nothing new, but earlier deferred commits may still have to be made durable.
+            if how is .Immediate && tx.durable < tx.live.txn {
+                let chain = tx.work.space.chain.clone()
+                let record = tx_record(tx, tx.live, chain, tx.work.space.base_pages, tx.work.space.tail)
+                tx_make_durable(mut tx, record)?
+            }
+            return false
+        }
+    }
+    for (number, buf) in plan.pages { out.push(Outgoing { number, buf: buf.clone() }) }
+    if (try tx_write_pages(mut tx, mut out, plan.page_count)) is .Err(error) { fail NotStored { error, poison: false } }
+
+    let next = Snapshot { txn: tx.work.txn, page_count: plan.page_count, catalog: tx.catalog }
+    if how is .Immediate {
+        let record = tx_record(tx, next, plan.chain.clone(), plan.base_pages, plan.tail)
+        tx_make_durable(mut tx, record)?
+    }
+    if (try space_apply(mut tx.work.space, move plan, next.txn)) is .Err(error) { fail NotStored { error, poison: true } }
+    tx.live = next
+    tx_publish(tx)
+    true
+}
+
+/// Gives every changed page its place, stores the changed tables in the catalog and plans the
+/// free-space log. Answers `.None` if nothing changed.
+priv fn tx_prepare(mut tx: WriteTx, mut out: Vec<Outgoing>) -> Option<SpacePlan> fails { Error } {
+    if tx.broken is .Some(e) { fail e }
+    space_unpark(mut tx.work.space, mut tx.work.claims)?
+    for i in 0..tx.tables.len() {
+        if tx.tables[i].gone { continue }
+        let tree = tx.tables[i].tree
+        tree.root = work_place(mut tx.work, tree.root, tree.longs > 0, mut out)?
+        tx.tables[i].tree = tree
+        if tree != tx.tables[i].saved {
+            let _ = tree_put(mut tx.work, mut tx.catalog, tx.tables[i].name, record_encode(tree))?
+            tx.tables[i].saved = tree
+        }
+    }
+    tx.catalog.root = work_place(mut tx.work, tx.catalog.root, false, mut out)?
+    if tx.catalog == tx.live.catalog { return .None }
+    let size = work_page_size(tx.work)
+    .Some(space_plan(mut tx.work.space, mut tx.work.claims, tx.work.txn, size, meta_tail_room(size))?)
+}
+
+priv fn tx_record(tx: WriteTx, s: Snapshot, move chain: Vec<u64>, base_pages: u64, tail: std.bytes.Bytes) -> Meta {
+    Meta {
+        page_size: work_page_size(tx.work), txn: s.txn, page_count: s.page_count,
+        catalog: s.catalog.root, tables: s.catalog.len,
+        log_head: if chain.is_empty() { NO_REF } else { chain[chain.len() - 1] },
+        log_pages: chain.len(), base_pages, tail: tail.clone(),
+    }
+}
+
+/// Steps 2 to 4: everything written so far, then the record that makes it count.
+priv fn tx_make_durable(mut tx: WriteTx, record: Meta) needs { std.sys.Fs } fails { NotStored } {
+    let slot = tx.slot
+    let page = meta_encode(record, slot)
+    let ordered = tx.inner.with { i => try file_barrier(i.file) }
+    if ordered is .Err(error) { fail NotStored { error, poison: true } }
+    let written = tx.inner.with { i =>
+        try {
+            file_write(i.file, slot * i.page_size, page)?
+            file_flush(i.file, i.traits)?
+        }
+    }
+    if written.is_err() { fail NotStored { error: Error.CommitUnknown, poison: true } }
+    tx.slot = 1 - slot
+    tx.settled = tx.durable
+    tx.settled_pages = tx.durable_pages
+    tx.durable = record.txn
+    tx.durable_pages = record.page_count
+}
+
+priv fn tx_publish(tx: WriteTx) {
+    let live = tx.live
+    let usage = space_usage(tx.work.space)
+    let fresh: Option<Shared<Seen>> = .Some(tx.work.base.seen.share())
+    tx.inner.with { i =>
+        i.state.with { mut s =>
+            s.live = live
+            s.usage = usage
+            if fresh.take() is .Some(seen) { std.mem.replace(mut s.seen, move seen).release() }
+        }
+    }
+    if move fresh is .Some(seen) { seen.release() }
+}
+
+/// Writes finished pages to the file, which will have `page_count` pages in use, and keeps their
+/// buffers for reuse.
+priv fn tx_write_pages(mut tx: WriteTx, mut out: Vec<Outgoing>, page_count: u64) needs { std.sys.Fs } fails { Error } {
+    if out.is_empty() { return }
+    out.sort_by { a, b => a.number.cmp(b.number) }
+    let size = work_page_size(tx.work)
+    let len = file_growth(tx.file_len, page_count * size)
+    if len > tx.file_len {
+        tx.inner.with { i => try file_resize(i.file, len) }?
+        tx.file_len = len
+    }
+    tx.inner.with { i => try write_runs(i.file, size, out) }?
+    if seen_room_of(tx.work.base) < page_count {
+        let grown = tx.work.base.seen.with { old => seen_grow(old, seen_goal(page_count)) }
+        std.mem.replace(mut tx.work.base.seen, move Shared.new(move grown)).release()
+    }
+    for o in move std.mem.take(mut out) {
+        // This very process computed the checksum from these very bytes.
+        pages_mark(tx.work.base, o.number)
+        frames_recycle(mut tx.work.frames, o.buf)
+    }
+}
+
+priv fn seen_room_of(p: Pages) -> u64 { p.seen.with { s => seen_room(s) } }
+
+/// Writes pages sorted by number, neighbours together.
+priv fn write_runs(file: std.os.Fd, page_size: u64, out: [Outgoing]) needs { std.sys.Fs } fails { Error } {
+    let gathered = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < out.len() {
+        let end = i + 1
+        let bytes = out[i].buf.len()
+        while end < out.len() && out[end].number * page_size == out[i].number * page_size + bytes
+            && bytes + out[end].buf.len() <= GATHER {
+            bytes += out[end].buf.len()
+            end += 1
+        }
+        if end == i + 1 {
+            file_write(file, out[i].number * page_size, out[i].buf)?
+        } else {
+            gathered.clear()
+            for o in out[i..end] { gathered.push_bytes(o.buf) }
+            file_write(file, out[i].number * page_size, gathered)?
+        }
+        i = end
+    }
+}
+
+/// Writes changed pages to the file early once they take up too much memory.
+@inline
+priv fn tx_make_room(mut tx: WriteTx) needs { std.sys.Fs } fails { Error } {
+    if tx.work.frames.bytes > tx.max_dirty { tx_write_ahead(mut tx)? }
+}
+
+/// Writes every changed page to the file without committing anything, and reads them from there
+/// from now on. Nothing refers to them until the transaction commits.
+priv fn tx_write_ahead(mut tx: WriteTx) needs { std.sys.Fs } fails { Error } {
+    if tx.work.frames.bytes == 0 { return }
+    let done = try tx_write_ahead_now(mut tx)
+    tx_guard(mut tx, move done)?
+}
+
+priv fn tx_write_ahead_now(mut tx: WriteTx) needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Outgoing> = []
+    for i in 0..tx.tables.len() {
+        let tree = tx.tables[i].tree
+        tx.tables[i].tree.root = work_place(mut tx.work, tree.root, tree.longs > 0, mut out)?
+    }
+    tx.catalog.root = work_place(mut tx.work, tx.catalog.root, false, mut out)?
+    let page_count = tx.work.space.page_count
+    tx_write_pages(mut tx, mut out, page_count)?
+    tx.work.base.page_count = page_count
+    let live_maps = tx.inner.with { i => i.traits.live_maps }
+    if !live_maps || tx.work.base.map.len() < page_count * work_page_size(tx.work) {
+        let map = tx.inner.with { i => try file_map(i.file) }?
+        unmap(move std.mem.replace(mut tx.work.base.map, move map))
+    }
+}

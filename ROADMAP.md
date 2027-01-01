@@ -8,8 +8,8 @@ lose or damage data stops everything else.
 | [0. Research and feasibility](#phase-0-research-and-feasibility) | done |
 | [1. Storage foundation](#phase-1-storage-foundation) | done |
 | [2. B+Tree](#phase-2-btree) | done |
-| [3. Transactions and durability](#phase-3-transactions-and-durability) | planned |
-| [4. Snapshots and concurrency](#phase-4-snapshots-and-concurrency) | planned |
+| [3. Transactions and durability](#phase-3-transactions-and-durability) | done |
+| [4. Snapshots and concurrency](#phase-4-snapshots-and-concurrency) | done |
 | [5. Developer experience](#phase-5-developer-experience) | planned |
 | [6. Performance](#phase-6-performance) | planned |
 | [7. Ecosystem](#phase-7-ecosystem) | planned |
@@ -36,16 +36,16 @@ lose or damage data stops everything else.
 
 ## Phase 3: transactions and durability
 
-- [ ] A power loss after any disk operation leaves a database that opens, verifies and holds a
+- [x] A power loss after any disk operation leaves a database that opens, verifies and holds a
       committed state no older than the last one promised.
-- [ ] Every disk operation can fail, and the error says truthfully what became of the transaction.
-- [ ] Savepoints and transactions larger than their memory budget agree with the reference.
+- [x] Every disk operation can fail, and the error says truthfully what became of the transaction.
+- [x] Savepoints and transactions larger than their memory budget agree with the reference.
 
 ## Phase 4: snapshots and concurrency
 
-- [ ] Readers on several threads see only whole transactions while a writer runs.
-- [ ] Pages an old reader needs are kept, and reused once it is gone.
-- [ ] The commit protocol and the rule for reusing pages hold in every state of a model.
+- [x] Readers on several threads see only whole transactions while a writer runs.
+- [x] Pages an old reader needs are kept, and reused once it is gone.
+- [x] The commit protocol and the rule for reusing pages hold in every state of a model.
 
 ## Phase 5: developer experience
 

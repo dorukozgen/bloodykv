@@ -1,0 +1,136 @@
+/// A disk that fails. Every write, resize and flush of a random history fails once, and after
+/// each failure the caller must have been told the truth: whether the transaction is stored,
+/// certainly not stored, or in doubt, and whether the handle is still good for writing.
+namespace bloodykv
+
+/// How a failed commit has to leave the database.
+@derive(Copy, Eq, Show)
+priv enum T_After { Usable, ReadOnly, InDoubt }
+
+priv fn t_after(e: Error) -> T_After {
+    match e {
+        .DiskFull | .Io { op: .Write, .. } | .Io { op: .Resize, .. } => .Usable
+        .Io { op: .Sync, .. } => .ReadOnly
+        .CommitUnknown => .InDoubt
+        _ => { assert false; .Usable }
+    }
+}
+
+/// Runs a history in which call number `at` fails. Answers whether there was such a call.
+priv fn t_fail_at(at: u64, code: i32, seed: u64) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let r = t_recorder(DiskFault { at, code })
+    provide { std.sys.MemFs, RecordedFs(r) } {
+        let ran = try t_fail_history(r, seed)
+        assert ran.is_ok()
+    }
+    let hit = r.inner.with_mutex { mut log => log.failed }
+    let _ = t_recorded(move r)
+    hit
+}
+
+priv fn t_failed(r: Recorder) -> bool { r.inner.with_mutex { mut log => log.failed } }
+
+priv fn t_fail_history(r: Recorder, seed: u64) needs { std.sys.Fs } fails { Error } {
+    let rng = std.rand.seeded(seed)
+    let options = Options { max_dirty_bytes: if seed % 2 == 0 { 20000 } else { 67108864 } }
+    // What readers see, what is certain to be on disk, and what else may be there.
+    let world = t_world()
+    let durable = t_world()
+    let maybe: Option<T_World> = .None
+    match (try Database.open_with(DISK_PATH, options)) {
+        // Creation failed: nothing was promised, and trying again works.
+        .Err(e) => { assert t_failed(r) && (e is .Io { .. } || e is .DiskFull); () }
+        .Ok(db) => {
+            let poisoned = false
+            for _ in 0u64..10 {
+                let next = world.clone()
+                let before = t_failed(r)
+                match (try t_fail_step(r, db, world, mut next, mut rng)) {
+                    .Err(_) => { assert false; break }
+                    .Ok(.Stored { how }) => {
+                        world = next
+                        if how is .Immediate { durable = world.clone() }
+                    }
+                    .Ok(.Refused { after }) => {
+                        assert !before
+                        if after is .InDoubt { maybe = .Some(next) }
+                        if after is .Usable { continue }
+                        assert t_no_writer(try db.begin_write()) == .Some(Error.Poisoned)
+                        poisoned = true
+                        break
+                    }
+                }
+            }
+            let before = t_failed(r)
+            match (try Database.close(move db)) {
+                // Closing makes deferred commits durable, unless the handle had stopped writing.
+                .Ok(_) => if !poisoned { durable = world.clone() }
+                .Err(e) => {
+                    assert !before && t_failed(r)
+                    if t_after(e) is .InDoubt { maybe = .Some(world.clone()) }
+                }
+            }
+        }
+    }
+    // The disk is fine from here on, even if it never got to fail.
+    r.inner.with_mutex { mut log => log.fault.at = 0 }
+    let db = Database.open_with(DISK_PATH, options)?
+    defer { let _ = try Database.close(move db) }
+    let _ = db.verify()?
+    let found = t_which(db, durable, maybe)?
+    // Everything works again.
+    let tx = db.begin_write()?
+    let changed = (try t_change(mut tx, mut found, mut rng, T_Shape { keys: 60, steps: 25, long_in: 6 })).is_ok()
+    let _ = tx.commit()?
+    assert changed
+    let _ = db.verify()?
+    t_assert_world(db, found)?
+}
+
+@derive(Copy)
+priv enum T_Step { Stored { how: Durability }, Refused { after: T_After } }
+
+/// One transaction. If it fails, readers must go on seeing the last one that worked.
+priv fn t_fail_step(r: Recorder, db: Database, world: T_World, mut next: T_World, mut rng: std.rand.Rng) -> T_Step needs { std.sys.Fs } fails { Error } {
+    let tx = db.begin_write()?
+    let shape = T_Shape { keys: 60, steps: 25, long_in: 6 }
+    let changed = (try t_change(mut tx, mut next, mut rng, shape)).is_ok()
+    if !changed {
+        // Only writing ahead does I/O before the commit, and it can always be undone.
+        let refused = (try tx.commit()).is_err()
+        assert refused && t_failed(r)
+        t_assert_world(db, world)?
+        return .Refused { after: .Usable }
+    }
+    let how: Durability = if rng.below(3) == 0 { .Deferred } else { .Immediate }
+    match (try tx.commit_with(how)) {
+        .Ok(_) => .Stored { how }
+        .Err(e) => {
+            assert t_failed(r)
+            t_assert_world(db, world)?
+            .Refused { after: t_after(e) }
+        }
+    }
+}
+
+/// Finds which of the allowed states a reopened database is in. There has to be one.
+priv fn t_which(db: Database, durable: T_World, maybe: Option<T_World>) -> T_World needs { std.sys.Fs } fails { Error } {
+    if t_holds(db, durable)? { return durable.clone() }
+    if maybe is .Some(w) && t_holds(db, w)? { return w.clone() }
+    assert false
+    durable.clone()
+}
+
+priv fn t_fail_everywhere(seed: u64, code: i32) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let at: u64 = 1
+    while t_fail_at(at, code, seed)? { at += 1 }
+    at - 1
+}
+
+test "every disk operation fails once: I/O errors" (seed: u64) {
+    provide { std.sys.MemFs } { assert t_fail_everywhere(seed, std.os.EIO)? > 10 }
+}
+
+test "every disk operation fails once: disk full" (seed: u64) {
+    provide { std.sys.MemFs } { assert t_fail_everywhere(seed + 50, std.os.ENOSPC)? > 10 }
+}

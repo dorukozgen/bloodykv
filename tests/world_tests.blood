@@ -1,0 +1,84 @@
+/// The reference every other test compares a database with: plain sorted lists, and random
+/// transactions applied to both.
+namespace bloodykv
+
+priv struct T_Row { key: Vec<u8>, value: Vec<u8> }
+/// The entries of tables `t0`, `t1` and `t2`, or `.None` for one that does not exist.
+priv struct T_World { tables: Vec<Option<Vec<T_Row>>> }
+
+priv fn t_world() -> T_World { T_World { tables: [.None, .None, .None] } }
+
+priv fn t_row_at(rows: [T_Row], key: [u8]) -> (u64, bool) {
+    let at = rows.partition_point { r => std.bytes.cmp(r.key, key) is .Less }
+    (at, at < rows.len() && rows[at].key.view_of().eq(key))
+}
+
+/// How large the values of a run get, and how many keys it uses.
+@derive(Copy)
+priv struct T_Shape { keys: u64, steps: u64, long_in: u64 }
+
+priv fn t_world_value(mut rng: std.rand.Rng, shape: T_Shape) -> Vec<u8> {
+    let n = if rng.below(shape.long_in) == 0 { rng.below(9000) } else { rng.below(120) }
+    Vec.filled(n, rng.below(256).to_u8())
+}
+
+/// Applies a few random changes to the transaction and to the reference alike.
+priv fn t_change(mut tx: WriteTx, mut w: T_World, mut rng: std.rand.Rng, shape: T_Shape) needs { std.sys.Fs } fails { Error } {
+    for _ in 0..1 + rng.below(shape.steps) {
+        let n = rng.below(3)
+        let name = "t$n"
+        if w.tables[n].is_none() {
+            let _ = tx.create_table(name)?
+            w.tables[n] = .Some([])
+        } else if rng.below(60) == 0 {
+            tx.drop_table(name)?
+            w.tables[n] = .None
+            continue
+        }
+        let t = tx.open_table(name)?
+        let rows = w.tables[n].take().unwrap_or([])
+        if rng.below(80) == 0 {
+            tx.clear_table(t)?
+            rows.clear()
+        }
+        let key: Vec<u8> = std.bytes.of_str("row/${rng.below(shape.keys)}")
+        let (at, hit) = t_row_at(rows, key)
+        if rng.below(3) == 0 {
+            assert tx.remove(t, key)? == hit
+            if hit { assert (try rows.remove(at)).is_ok() }
+        } else {
+            let value = t_world_value(mut rng, shape)
+            assert tx.insert(t, key, value)? == !hit
+            if hit { rows[at].value = value } else { assert (try rows.insert(at, T_Row { key, value })).is_ok() }
+        }
+        w.tables[n] = .Some(rows)
+    }
+}
+
+/// Whether the database holds exactly what the reference says.
+priv fn t_holds(db: Database, w: T_World) -> bool needs { std.sys.Fs } fails { Error } {
+    db.read { mut tx =>
+        let same = true
+        for n in 0u64..3 {
+            let name = "t$n"
+            if tx.has_table(name)? != w.tables[n].is_some() { same = false; break }
+            if w.tables[n] is .Some(rows) {
+                let t = tx.open_table(name)?
+                if !t_same_rows(tx, t, rows)? { same = false; break }
+            }
+        }
+        same
+    }?
+}
+
+priv fn t_same_rows(tx: ReadTx, t: Table, rows: [T_Row]) -> bool fails { Error } {
+    if tx.len(t)? != rows.len() { return false }
+    let r = tx.iter(t)?
+    for row in rows {
+        let .Some(e) = r.next()? else { return false }
+        if !e.key.eq(row.key) || !e.value.eq(row.value) { return false }
+    }
+    r.next()?.is_none()
+}
+
+priv fn t_assert_world(db: Database, w: T_World) needs { std.sys.Fs } fails { Error } { assert t_holds(db, w)? }

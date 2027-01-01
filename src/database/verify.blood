@@ -1,0 +1,128 @@
+/// Looking a database over: what it is made of, and whether all of it holds together.
+namespace bloodykv
+
+/// How a database uses its file, as of its newest commit.
+@derive(Eq, Show)
+pub struct Stats {
+    /// The number of the newest commit.
+    pub version: u64
+    pub tables: u64
+    pub page_size: u64
+    /// Pages in the file, in use or free.
+    pub pages: u64
+    /// Pages the next write transaction may use.
+    pub free_pages: u64
+    /// Pages that hold data only older snapshots can reach, and become free once nobody needs
+    /// those snapshots.
+    pub pending_pages: u64
+    /// Pages of the free-space log.
+    pub log_pages: u64
+    /// Open read transactions.
+    pub readers: u64
+    /// The commit the oldest of them reads. Pages retired since then cannot be reused.
+    pub oldest_reader: Option<u64>
+    /// The length of the file, which grows in steps ahead of need while it is open.
+    pub file_bytes: u64
+}
+
+/// What one table is made of.
+@derive(Copy, Eq, Show)
+pub struct TableStats {
+    pub entries: u64
+    /// Levels from the root to the leaves; 0 for an empty table.
+    pub height: u64
+    pub branch_pages: u64
+    pub leaf_pages: u64
+    /// Values too long for a leaf, and the pages they take.
+    pub long_values: u64
+    pub value_pages: u64
+    /// Bytes in use in the branch and leaf pages.
+    pub used_bytes: u64
+}
+
+/// What [[Database.verify]] went through.
+@derive(Eq, Show)
+pub struct Report {
+    pub version: u64
+    pub tables: u64
+    pub entries: u64
+    pub pages: u64
+    pub branch_pages: u64
+    pub leaf_pages: u64
+    pub value_pages: u64
+    pub log_pages: u64
+    /// Free and pending pages together.
+    pub unused_pages: u64
+}
+
+pub fn Database.stats(db: Database) -> Stats needs { std.sys.Fs } fails { Error } {
+    let file_bytes = db.inner.with { i => try file_size(i.file) }?
+    db.inner.with { i =>
+        i.state.with { mut s =>
+            let readers: u64 = 0
+            for r in s.readings { readers += r.count }
+            Stats {
+                version: s.live.txn, tables: s.live.catalog.len, page_size: i.page_size,
+                pages: s.live.page_count, free_pages: s.usage.free, pending_pages: s.usage.pending,
+                log_pages: s.usage.log, readers, oldest_reader: oldest_reading(s), file_bytes,
+            }
+        }
+    }
+}
+
+/// Counts a table's pages by walking all of them.
+pub fn ReadTx.table_stats(tx: ReadTx, table: Table) -> TableStats fails { Error } {
+    let seen = pageset_new()
+    let c = tree_census(tx, read_tree(tx, table)?, mut seen)?
+    TableStats {
+        entries: c.entries, height: c.height, branch_pages: c.branches, leaf_pages: c.leaves,
+        long_values: c.longs, value_pages: c.long_pages, used_bytes: c.used,
+    }
+}
+
+/// Reads every page the newest commit refers to and checks all there is to check: each page's
+/// checksum and layout, the order of keys within and across pages, the entry counts, and that
+/// every page of the file is used exactly once or known to be unused. Fails `Corrupt` at the first
+/// thing that is wrong.
+///
+/// Readers go on meanwhile; writers wait.
+pub fn Database.verify(db: Database) -> Report needs { std.sys.Fs } fails { Error } {
+    let tx = db.begin_write()?
+    defer WriteTx.rollback(move tx)
+    tx_verify(tx)?
+}
+
+priv fn tx_verify(tx: WriteTx) -> Report fails { Error } {
+    let size = work_page_size(tx.work)
+    // Straight from the file, so that no page passes because it passed before.
+    let image = Image { file: tx.work.base.map.view_of(), page_size: size, page_count: tx.live.page_count }
+    let claimed = pageset_new()
+    let total = tree_census(image, tx.live.catalog, mut claimed)?
+    let entries: u64 = 0
+    let walk = Walk { at: [] }
+    walk_edge(mut walk, image, tx.live.catalog, false)?
+    while walk_next(mut walk, image)? is .Some((r, i)) {
+        let record = leaf_value(image, image.node(r)?, i)?
+        let .Some(t) = record_decode(record) else { fail corrupt(ref_number(r), .Layout) }
+        let c = tree_census(image, t, mut claimed)?
+        entries += c.entries
+        total.branches += c.branches
+        total.leaves += c.leaves
+        total.long_pages += c.long_pages
+    }
+    let space = tx.work.space
+    for r in space.chain {
+        if !pageset_add(mut claimed, Run { start: ref_number(r), len: 1 }) { fail corrupt(ref_number(r), .Space) }
+    }
+    let unused = space_unreferenced(space, [], space.page_count)?
+    for run in unused {
+        if !pageset_add(mut claimed, run) { fail corrupt(run.start, .Space) }
+    }
+    let lost = pageset_next_gap(claimed, FIRST_PAGE)
+    if lost < tx.live.page_count { fail corrupt(lost, .Space) }
+    Report {
+        version: tx.live.txn, tables: tx.live.catalog.len, entries, pages: tx.live.page_count,
+        branch_pages: total.branches, leaf_pages: total.leaves, value_pages: total.long_pages,
+        log_pages: space.chain.len(), unused_pages: runs_pages(unused),
+    }
+}

@@ -1,0 +1,260 @@
+/// Write transactions.
+namespace bloodykv
+
+/// A table this transaction has opened.
+priv struct OpenTable {
+    name: str
+    tree: Tree
+    /// The tree as the catalog has it. Only tables that differ from it are stored.
+    saved: Tree
+    gone: bool
+}
+
+/// What a savepoint goes back to.
+priv struct Mark {
+    id: u64
+    catalog: Tree
+    trees: Vec<(Tree, Tree, bool)>
+    claims: ClaimMark
+}
+
+/// A point within a write transaction to go back to; see [[WriteTx.savepoint]].
+@derive(Copy, Eq, Show)
+pub struct Savepoint { priv tx: u64, priv id: u64 }
+
+/// The write transaction. It sees its own changes at once; nobody else sees any of them until it
+/// commits, and then sees all of them. It must be ended with [[WriteTx.commit]] or
+/// [[WriteTx.rollback]]: a program that forgets does not compile.
+pub linear struct WriteTx {
+    priv inner: Shared<Inner>
+    priv work: Work
+    priv live: Snapshot
+    priv catalog: Tree
+    priv tables: Vec<OpenTable>
+    priv names: Map<str, u64>
+    priv marks: Vec<Mark>
+    priv next_mark: u64
+    priv id: u64
+    priv slot: u64
+    priv durable: u64
+    priv settled: u64
+    priv durable_pages: u64
+    priv settled_pages: u64
+    priv file_len: u64
+    priv max_dirty: u64
+    /// The failure that left the trees half changed. Such a transaction can only be rolled back.
+    priv broken: Option<Error>
+}
+
+impl PageSource for WriteTx {
+    @inline
+    fn node(s: Self, r: u64) -> [u8] fails { Error } { s.work.node(r)? }
+    @inline
+    fn long(s: Self, head: u64, len: u64) -> [u8] fails { Error } { s.work.long(head, len)? }
+}
+
+priv fn write_tx_new(move inner: Shared<Inner>, move pages: Pages, move writer: Writer, live: Snapshot, id: u64) -> WriteTx {
+    let Writer { space, frames, file_len, slot, durable, settled, durable_pages, settled_pages } = move writer
+    let claims = claims_new(space)
+    let max_dirty = inner.with { i => i.options.max_dirty_bytes }
+    WriteTx {
+        inner,
+        work: Work { txn: live.txn + 1, base: pages, frames, space, claims, path: [] },
+        live, catalog: live.catalog, tables: [], names: Map.new(), marks: [], next_mark: 0, id,
+        slot, durable, settled, durable_pages, settled_pages, file_len, max_dirty, broken: .None,
+    }
+}
+
+/// Discards every change.
+pub fn WriteTx.rollback(move tx: WriteTx) needs { std.sys.Fs } { tx_end(move tx, true) }
+
+/// The number of the commit this transaction builds on.
+pub fn WriteTx.version(tx: WriteTx) -> u64 { tx.live.txn }
+
+priv fn check_name(name: str) fails { Error } {
+    if name.is_empty() || name.len() > MAX_TABLE_NAME { fail Error.InvalidTableName }
+}
+
+/// Runs a change to the trees. If it fails the transaction is broken: some pages may have been
+/// changed and others not, so nothing may be stored from it any more.
+@inline
+priv fn tx_guard<R>(mut tx: WriteTx, move r: Result<R, Error>) -> R fails { Error } {
+    match move r {
+        .Ok(v) => v
+        .Err(e) => {
+            tx.broken = .Some(e)
+            fail e
+        }
+    }
+}
+
+/// The table called `name`, or `TableNotFound`.
+pub fn WriteTx.open_table(mut tx: WriteTx, name: str) -> Table fails { Error } {
+    if tx.names.get_view_str(name) is .Some(i) { return Table { tx: tx.id, index: i } }
+    let .Some(tree) = catalog_find(tx, tx.catalog, name)? else { fail Error.TableNotFound }
+    tx_add_table(mut tx, name, tree)
+}
+
+/// Creates a table, or fails `TableExists`.
+pub fn WriteTx.create_table(mut tx: WriteTx, name: str) -> Table needs { std.sys.Fs } fails { Error } {
+    check_name(name)?
+    if tx.has_table(name)? { fail Error.TableExists }
+    let record = record_encode(tree_empty())
+    let put = try tree_put(mut tx.work, mut tx.catalog, name, record)
+    let _ = tx_guard(mut tx, move put)?
+    tx_make_room(mut tx)?
+    tx_add_table(mut tx, name, tree_empty())
+}
+
+/// The table called `name`, created if there is none.
+pub fn WriteTx.ensure_table(mut tx: WriteTx, name: str) -> Table needs { std.sys.Fs } fails { Error } {
+    if tx.has_table(name)? { tx.open_table(name)? } else { tx.create_table(name)? }
+}
+
+priv fn tx_add_table(mut tx: WriteTx, name: str, tree: Tree) -> Table {
+    let index = tx.tables.len()
+    tx.tables.push(OpenTable { name: name.clone(), tree, saved: tree, gone: false })
+    tx.names.insert(name.clone(), index)
+    Table { tx: tx.id, index }
+}
+
+/// Removes a table with everything in it. Handles to it stop working.
+pub fn WriteTx.drop_table(mut tx: WriteTx, name: str) fails { Error } {
+    let table = tx.open_table(name)?
+    let cleared = try tree_clear(mut tx.work, mut tx.tables[table.index].tree)
+    tx_guard(mut tx, move cleared)?
+    let removed = try tree_remove(mut tx.work, mut tx.catalog, name)
+    let _ = tx_guard(mut tx, move removed)?
+    tx.tables[table.index].gone = true
+    let _ = tx.names.remove(name)
+}
+
+/// Whether there is a table called `name`.
+pub fn WriteTx.has_table(tx: WriteTx, name: str) -> bool fails { Error } {
+    tx.names.contains_str(name) || tree_contains(tx, tx.catalog, name)?
+}
+
+/// The names of all tables, in byte order.
+pub fn WriteTx.table_names(tx: WriteTx) -> Vec<str> fails { Error } { catalog_names(tx, tx.catalog)? }
+
+@inline
+priv fn write_index(tx: WriteTx, table: Table) -> u64 fails { Error } {
+    if table.tx != tx.id || tx.tables[table.index].gone { fail Error.StaleTable }
+    table.index
+}
+
+@inline
+priv fn write_tree(tx: WriteTx, table: Table) -> Tree fails { Error } { tx.tables[write_index(tx, table)?].tree }
+
+priv fn check_entry(tx: WriteTx, key: [u8], value: [u8]) fails { Error } {
+    let max = max_key_len(work_page_size(tx.work))
+    if key.len() > max { fail Error.KeyTooLarge { len: key.len(), max } }
+    if value.len() > MAX_VALUE_LEN { fail Error.ValueTooLarge { len: value.len(), max: MAX_VALUE_LEN } }
+}
+
+/// Sets `key` to `value`, replacing any value it had. Answers whether the key is new.
+pub fn WriteTx.insert(mut tx: WriteTx, table: Table, key: [u8], value: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+    let i = write_index(tx, table)?
+    check_entry(tx, key, value)?
+    let put = try tree_put(mut tx.work, mut tx.tables[i].tree, key, value)
+    let new = tx_guard(mut tx, move put)?
+    tx_make_room(mut tx)?
+    new
+}
+
+/// Adds an entry, or fails `KeyExists` and changes nothing if the key has a value.
+pub fn WriteTx.insert_new(mut tx: WriteTx, table: Table, key: [u8], value: [u8]) needs { std.sys.Fs } fails { Error } {
+    if tx.contains(table, key)? { fail Error.KeyExists }
+    let _ = tx.insert(table, key, value)?
+}
+
+/// Replaces the value of a key that has one. Answers false and changes nothing if it has none.
+pub fn WriteTx.update(mut tx: WriteTx, table: Table, key: [u8], value: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+    if !tx.contains(table, key)? { return false }
+    let _ = tx.insert(table, key, value)?
+    true
+}
+
+/// Removes `key`. Answers whether it was there.
+pub fn WriteTx.remove(mut tx: WriteTx, table: Table, key: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+    let i = write_index(tx, table)?
+    let removed = try tree_remove(mut tx.work, mut tx.tables[i].tree, key)
+    let was = tx_guard(mut tx, move removed)?
+    tx_make_room(mut tx)?
+    was
+}
+
+/// Removes every entry of a table, which is much faster than removing them one by one.
+pub fn WriteTx.clear_table(mut tx: WriteTx, table: Table) fails { Error } {
+    let i = write_index(tx, table)?
+    let cleared = try tree_clear(mut tx.work, mut tx.tables[i].tree)
+    tx_guard(mut tx, move cleared)?
+}
+
+/// The value of `key`, with this transaction's own changes, or `.None`.
+pub fn WriteTx.get(tx: WriteTx, table: Table, key: [u8]) -> Option<[u8]> from { tx } fails { Error } {
+    tree_get(tx, write_tree(tx, table)?, key)?
+}
+
+pub fn WriteTx.contains(tx: WriteTx, table: Table, key: [u8]) -> bool fails { Error } {
+    tree_contains(tx, write_tree(tx, table)?, key)?
+}
+
+/// How many entries the table has.
+pub fn WriteTx.len(tx: WriteTx, table: Table) -> u64 fails { Error } { write_tree(tx, table)?.len }
+
+/// The entries between two bounds, in key order. The transaction cannot change while the range
+/// is in use, so nothing is skipped or seen twice.
+pub fn WriteTx.range(tx: view WriteTx, table: Table, from: Bound, to: Bound) -> Range from { tx } fails { Error } {
+    range_new(Origin.Changes { work: tx.work }, write_tree(tx, table)?, from, to)?
+}
+
+/// All entries, in key order.
+pub fn WriteTx.iter(tx: view WriteTx, table: Table) -> Range from { tx } fails { Error } {
+    range_new(Origin.Changes { work: tx.work }, write_tree(tx, table)?, .Unbounded, .Unbounded)?
+}
+
+/// The entries whose key starts with `prefix`, in key order.
+pub fn WriteTx.prefix(tx: view WriteTx, table: Table, prefix: [u8]) -> Range from { tx } fails { Error } {
+    range_prefix(Origin.Changes { work: tx.work }, write_tree(tx, table)?, prefix)?
+}
+
+/// Marks this point of the transaction, for [[WriteTx.restore]] to go back to. Changes made so
+/// far are written to the file, though not yet committed, so a savepoint is not free.
+pub fn WriteTx.savepoint(mut tx: WriteTx) -> Savepoint needs { std.sys.Fs } fails { Error } {
+    if tx.broken is .Some(e) { fail e }
+    tx_write_ahead(mut tx)?
+    let trees: Vec<(Tree, Tree, bool)> = []
+    for t in tx.tables { trees.push((t.tree, t.saved, t.gone)) }
+    let claims = claims_mark(mut tx.work.claims)
+    tx.next_mark += 1
+    tx.marks.push(Mark { id: tx.next_mark, catalog: tx.catalog, trees, claims })
+    Savepoint { tx: tx.id, id: tx.next_mark }
+}
+
+/// Undoes every change made since `to`. The savepoint can be used again; later ones cannot, and
+/// neither can handles to tables opened after it.
+pub fn WriteTx.restore(mut tx: WriteTx, to: Savepoint) fails { Error } {
+    if tx.broken is .Some(e) { fail e }
+    let at = tx.marks.view_of().partition_point { m => m.id < to.id }
+    if to.tx != tx.id || at == tx.marks.len() || tx.marks[at].id != to.id { fail Error.StaleSavepoint }
+    frames_reset(mut tx.work.frames)
+    let rewound = try space_rewind(mut tx.work.space, mut tx.work.claims, tx.marks[at].claims)
+    tx_guard(mut tx, move rewound)?
+    tx.catalog = tx.marks[at].catalog
+    tx.names.clear()
+    for i in 0..tx.tables.len() {
+        if i < tx.marks[at].trees.len() {
+            let (tree, saved, gone) = tx.marks[at].trees[i]
+            tx.tables[i].tree = tree
+            tx.tables[i].saved = saved
+            tx.tables[i].gone = gone
+            if !gone { tx.names.insert(tx.tables[i].name.clone(), i) }
+        } else {
+            // Its pages went with everything else since the savepoint.
+            tx.tables[i].tree = tree_empty()
+            tx.tables[i].gone = true
+        }
+    }
+    tx.marks.truncate(at + 1)
+}
