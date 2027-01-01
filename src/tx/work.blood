@@ -1,0 +1,78 @@
+/// Everything a write transaction owns while it runs: the snapshot it started from, the pages it
+/// has changed, and the allocator with a record of what was taken from it.
+namespace bloodykv
+
+/// A branch on the way to a leaf, and which of its children the way goes through.
+@derive(Copy)
+priv struct Step { frame: u64, child: u64 }
+
+priv struct Work {
+    txn: u64
+    base: Pages
+    frames: Frames
+    space: Space
+    claims: Claims
+    /// The branches above the leaf being edited, root first.
+    path: Vec<Step>
+}
+
+impl PageSource for Work {
+    @inline
+    fn node(s: Self, r: u64) -> [u8] fails { Error } {
+        if ref_is_frame(r) { return s.frames.bufs[ref_frame(r)].view_of() }
+        s.base.node(r)?
+    }
+    fn long(s: Self, head: u64, len: u64) -> [u8] fails { Error } {
+        if ref_is_frame(head) { return s.frames.bufs[ref_frame(head)].view_of()[PAGE_HEADER..PAGE_HEADER + len] }
+        s.base.long(head, len)?
+    }
+}
+
+@inline
+priv fn work_page_size(w: Work) -> u64 { w.frames.page_size }
+
+/// Lets go of `n` pages of the file. Pages this transaction wrote itself are free at once;
+/// others must wait for the snapshots that can still reach them.
+priv fn work_release(mut w: Work, number: u64, n: u64, written_by: u64) fails { Error } {
+    if written_by == w.txn {
+        space_return(mut w.space, mut w.claims, number, n)?
+    } else {
+        claims_retire(mut w.claims, number, n)
+    }
+}
+
+/// Lets go of the node `r` refers to, in memory or in the file.
+priv fn work_drop_node(mut w: Work, r: u64) fails { Error } {
+    if ref_is_frame(r) {
+        frames_drop(mut w.frames, ref_frame(r))
+    } else {
+        let by = page_txn(w.base.node(r)?)
+        work_release(mut w, ref_number(r), 1, by)?
+    }
+}
+
+/// Lets go of a long value's pages.
+priv fn work_drop_long(mut w: Work, head: u64, len: u64) fails { Error } {
+    if ref_is_frame(head) {
+        frames_drop(mut w.frames, ref_frame(head))
+        return
+    }
+    let size = work_page_size(w)
+    let span = image_long_span(w.base.map.view_of(), size, w.base.page_count, head, len)?
+    // Only the header matters here, so the value itself is not read.
+    if !long_header_ok(span, len) || !page_answers_to(span, head) { fail corrupt(ref_number(head), .Kind) }
+    let by = page_txn(span)
+    work_release(mut w, ref_number(head), overflow_pages(len, size), by)?
+}
+
+/// Makes the node `r` refers to this transaction's own to change, and answers its frame.
+priv fn work_own(mut w: Work, r: u64, above: Option<u8>) -> u64 fails { Error } {
+    if ref_is_frame(r) { return ref_frame(r) }
+    let buf = frames_buffer(mut w.frames)
+    let p = w.base.node(r)?
+    check_level(p, r, above)?
+    let by = page_txn(p)
+    let _ = std.slice.copy_bytes(mut buf.view_of_mut(), p)
+    work_release(mut w, ref_number(r), 1, by)?
+    frames_put(mut w.frames, move buf)
+}

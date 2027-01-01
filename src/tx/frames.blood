@@ -1,0 +1,66 @@
+/// The pages a write transaction has made or changed, held in memory until they are written.
+/// While a page is here, references to it carry a frame number instead of a page number; it gets
+/// its place in the file only when the transaction commits or runs out of room.
+namespace bloodykv
+
+/// Page buffers kept for the next transaction rather than given back to the heap.
+priv const SPARE_LIMIT: u64 = 4096
+
+priv struct Frames {
+    page_size: u64
+    /// Whole pages, or the header and bytes of a long value. An unused frame holds nothing.
+    bufs: Vec<Vec<u8>>
+    idle: Vec<u64>
+    spare: Vec<Vec<u8>>
+    /// Bytes in use.
+    bytes: u64
+}
+
+priv fn frames_new(page_size: u64) -> Frames {
+    Frames { page_size, bufs: [], idle: [], spare: [], bytes: 0 }
+}
+
+/// A page-sized buffer with whatever bytes it last held.
+@inline
+priv fn frames_buffer(mut f: Frames) -> Vec<u8> {
+    match (try f.spare.pop()) {
+        .Ok(buf) => buf
+        .Err(_) => Vec.filled(f.page_size, 0)
+    }
+}
+
+/// Keeps a page-sized buffer for reuse and drops any other.
+priv fn frames_recycle(mut f: Frames, move buf: Vec<u8>) {
+    if buf.len() == f.page_size && f.spare.len() < SPARE_LIMIT { f.spare.push(buf) }
+}
+
+priv fn frames_put(mut f: Frames, move buf: Vec<u8>) -> u64 {
+    f.bytes += buf.len()
+    if (try f.idle.pop()) is .Ok(id) {
+        f.bufs[id] = buf
+        return id
+    }
+    f.bufs.push(buf)
+    f.bufs.len() - 1
+}
+
+/// Empties a frame and answers what it held.
+priv fn frames_take(mut f: Frames, id: u64) -> Vec<u8> {
+    let buf = std.mem.take(mut f.bufs[id])
+    f.bytes -= buf.len()
+    f.idle.push(id)
+    buf
+}
+
+priv fn frames_drop(mut f: Frames, id: u64) {
+    let buf = frames_take(mut f, id)
+    frames_recycle(mut f, move buf)
+}
+
+/// Empties every frame, keeping the buffers.
+priv fn frames_reset(mut f: Frames) {
+    let all = std.mem.take(mut f.bufs)
+    for buf in move all { frames_recycle(mut f, move buf) }
+    f.idle.clear()
+    f.bytes = 0
+}

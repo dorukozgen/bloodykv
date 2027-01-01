@@ -1,0 +1,51 @@
+/// Giving changed pages their place in the file. Pages are numbered only here, when the
+/// transaction is done with them, so pages that were made and dropped along the way never reach
+/// the allocator, and neighbouring leaves get neighbouring page numbers.
+namespace bloodykv
+
+/// A finished page, or the pages of one long value, on the way to the file.
+priv struct Outgoing { number: u64, buf: Vec<u8> }
+
+/// Places every changed page under `r`, children first, and answers the reference to store for it.
+/// `longs` says whether leaves may hold long values, which then have to be placed as well.
+priv fn work_place(mut w: Work, r: u64, longs: bool, mut out: Vec<Outgoing>) -> u64 fails { Error } {
+    if !ref_is_frame(r) { return r }
+    let buf = frames_take(mut w.frames, ref_frame(r))
+    if page_level(buf) > 0 {
+        for i in 0..node_count(buf) + 1 {
+            let child = branch_child(buf, i)
+            if ref_is_frame(child) {
+                let placed = work_place(mut w, child, longs, mut out)?
+                branch_set_child(mut buf.view_of_mut(), i, placed)
+            }
+        }
+    } else if longs {
+        for i in 0..node_count(buf) {
+            if leaf_stored(buf, i) is .Long { head, len } && ref_is_frame(head) {
+                let placed = work_place_long(mut w, head, len, mut out)?
+                leaf_set_head(mut buf.view_of_mut(), i, placed)
+            }
+        }
+    }
+    let number = space_take(mut w.space, mut w.claims, 1)?
+    let placed = page_seal(mut buf.view_of_mut(), number, w.txn)
+    out.push(Outgoing { number, buf })
+    placed
+}
+
+priv fn work_place_long(mut w: Work, head: u64, len: u64, mut out: Vec<Outgoing>) -> u64 fails { Error } {
+    let buf = frames_take(mut w.frames, ref_frame(head))
+    let number = space_take(mut w.space, mut w.claims, overflow_pages(len, work_page_size(w)))?
+    let placed = long_seal(mut buf.view_of_mut(), len, number, w.txn)
+    out.push(Outgoing { number, buf })
+    placed
+}
+
+priv fn long_seal(mut p: [u8], len: u64, number: u64, txn: u64) -> u64 {
+    page_seal(mut p[..PAGE_HEADER + len], number, txn)
+}
+
+priv fn leaf_set_head(mut p: [u8], i: u64, head: u64) {
+    let at = node_payload_at(p, i) + VALUE_TAG
+    std.bytes.store_u64_le_slice(mut p, at, head)
+}
