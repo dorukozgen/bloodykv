@@ -456,8 +456,9 @@ static void test_range_calls(void) {
     ANSWERS(BKV_INVALID_ARGUMENT, bkv_range(table, 3, NULL, 0, BKV_UNBOUNDED, NULL, 0, &range));
     ANSWERS(BKV_INVALID_ARGUMENT, bkv_range(table, BKV_UNBOUNDED, NULL, 0, -1, NULL, 0, &range));
     CHECK(range.number == 0);
-    /* Nobody looks at the key where there is no bound. */
-    ANSWERS(BKV_OK, bkv_range(table, BKV_UNBOUNDED, BYTES("z"), BKV_UNBOUNDED, BYTES("0"), &range));
+    /* Nobody reads the key where there is no bound, so it does no harm if its length is wrong. */
+    static const uint8_t one[1];
+    ANSWERS(BKV_OK, bkv_range(table, BKV_UNBOUNDED, one, (size_t)1 << 28, BKV_UNBOUNDED, one, (size_t)1 << 28, &range));
     ANSWERS(BKV_OK, bkv_next(range, key, sizeof key, &key_len, value, sizeof value, &value_len));
     CHECK(key_len == 1 && key[0] == 'a');
 
