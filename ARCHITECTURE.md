@@ -3,8 +3,9 @@
 BloodyKV is an embedded storage engine: a library that keeps ordered binary
 keys and values in one file and changes them in transactions. This document
 explains how it works and why it is safe. The bytes are specified in
-[FORMAT.md](FORMAT.md), and the reasons for the larger choices are in
-[docs/decisions.md](docs/decisions.md).
+[FORMAT.md](FORMAT.md), the reasons for the larger choices are in
+[docs/decisions.md](docs/decisions.md), and how all of it is tested is in
+[docs/testing.md](docs/testing.md).
 
 When two goals conflict, the earlier one in this list wins: integrity of the
 data, durability, predictable behavior, speed, memory use, a small API, code
