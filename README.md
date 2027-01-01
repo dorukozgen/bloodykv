@@ -10,8 +10,13 @@ writer, and a commit becomes visible atomically or not at all.
 > **Status: pre-alpha.** The file format and the API still change. Do not store
 > data you cannot recreate.
 
-Development happens in pull requests against `main`. The architecture, the file
-format and the roadmap land with the first one.
+## Documents
+
+- [ARCHITECTURE.md](ARCHITECTURE.md): how it works and why it is safe
+- [FORMAT.md](FORMAT.md): every byte of the file
+- [ROADMAP.md](ROADMAP.md): what is done, what is next, and what it takes
+- [docs/decisions.md](docs/decisions.md): what was decided, and instead of what
+- [docs/blood.md](docs/blood.md): what the language offers and where it limits us
 
 ## License
 

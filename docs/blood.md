@@ -1,0 +1,85 @@
+# What Blood offers a storage engine
+
+BloodyKV is pinned to Blood 0.0.30 (`c28f0905`, released 2026-12-31) in
+[`workspace.blood`](../workspace.blood). Blood is pre-alpha and changes without
+backward compatibility, so nothing here was assumed from other languages: every
+row was tried with a small program or is exercised by this repository's tests, on
+Linux 7.0 x86-64 with Clang 21.
+
+## What works
+
+| Need | In Blood 0.0.30 | Used for |
+|---|---|---|
+| Memory | `Vec`, `Box` and `Bytes` with one owner each; no garbage collector and no hidden reference counts | page buffers, kept and reused between transactions |
+| Ownership | moves, borrows and `linear` types, checked at compile time; a slice carries where it came from | reads that return slices of the file; transactions that cannot be forgotten |
+| Atomics | `std.sync.Atomic` for integers, with the usual orderings | the bitmap of checked pages |
+| Threads | `std.tasks` with `PoolTasks`; `Mutex`, `Semaphore`, `Shared` | concurrent readers, the queue of writers |
+| Positional file I/O | `Fs.read_at`, `Fs.write_at` | all writes |
+| Flushing | `Fs.sync` with `Ordered` (`fdatasync` on Linux, `F_BARRIERFSYNC` on macOS) and `Stable` (`fsync`, `F_FULLFSYNC`); `Fs.sync_dir_os` | the commit protocol, durable creation |
+| Locking | `Fs.lock`, an advisory lock on the whole file | one handle at a time |
+| Mapping | `Fs.mmap_ro_fd`, read-only, of the whole file as it is | all reads |
+| Errors | typed, listed in a function's signature, and checked | `Error` |
+| Traits and generics | compiled separately for each use | one tree for all sources of pages |
+| Hashing | `std.hash.xxh64`: 10 GB/s here, 400 ns for 4 KiB | page checksums |
+| Testing | tests with seeds, in-memory file systems, layers that wrap a service | replacing the disk underneath the engine |
+| Model checking | the `verify` package | the commit protocol and the rule for reusing pages |
+| C ABI | `@export` with `--emit cdylib` and `staticlib`, and a generated header | not used yet |
+
+## What does not, and what follows from it
+
+**A mapping cannot be larger than the file, and is private.** `Fs.mmap_ro_fd` maps
+the file's current length with `MAP_PRIVATE`. Reserving address space for a file to
+grow into, as LMDB does, is not possible. Transactions therefore own their
+mappings and take a new one when the file has outgrown them. Whether a private
+mapping shows later writes is unspecified in POSIX. It does on Linux, which the
+test "a reader keeps its snapshot while writers go on: on the host" depends on; on
+every other system the engine makes a mapping at least as new as the snapshot.
+
+**No slices over foreign memory.** Code outside the standard library cannot turn an
+address into a slice, so even a mapping made through foreign calls could not be read
+without copying. This is the main reason there are no foreign calls.
+
+**Slices cannot leave `Shared.with`.** What a reference-counted value holds can only be
+used inside a callback. A transaction can thus not lend out a mapping that several
+transactions share, which is the other half of the reason why each has its own.
+
+**A `linear struct` cannot be shared between threads**, but a plain struct with linear
+fields can, and must still be consumed. `Database` is such a plain struct.
+
+**A deferred close and a live range do not mix.** In
+
+```blood
+let tx = db.begin_read()?
+defer ReadTx.close(move tx)
+let all = tx.iter(table)?
+while all.next()? is .Some(e) { }
+```
+
+the `?` in the loop would close the transaction while `all` still refers to it, and the
+compiler refuses it. Code inside `db.read { mut tx => .. }`, or in a function that takes the
+transaction as a parameter, is not affected.
+
+**Traits cannot do I/O.** Trait methods may not use services such as `Fs`. Reading pages
+from a mapping is not a service call, so `PageSource` can be a trait; with positional reads
+it could not.
+
+**The profiler needs performance events.** `blood profile` cannot sample where
+`kernel.perf_event_paranoid` is above 2, and counts instructions only.
+
+## Platforms
+
+| | State |
+|---|---|
+| Linux x86-64 | developed and tested here |
+| Linux arm64, macOS arm64 | should work: every call the engine makes exists there, and mappings are renewed where they need to be. Not tested. |
+| Windows | not tested; Blood itself calls its support experimental |
+| WebAssembly | not possible yet: files cannot be mapped. It needs a source of pages that reads them, behind the same `PageSource` trait. |
+
+Use local file systems only. Network file systems may not keep mappings and writes in step,
+may ignore locks, and differ in what a flush promises.
+
+## Changing the version
+
+The version is pinned in `workspace.blood`, and `package.lock` pins the `verify` package to the
+same release. To move, run `blood toolchain use X.Y.Z`, `blood pkg update` and the whole test
+suite, and read the release's upgrade notes for changes to the calls in the first table.
