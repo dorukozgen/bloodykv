@@ -1,0 +1,5 @@
+/// Which release this is. `tools/release.py` keeps it the same as in `package.blood`.
+namespace bloodykv
+
+/// The version of BloodyKV, such as "0.1.0". What it promises is in docs/releases.md.
+pub const VERSION: str = "0.1.0"

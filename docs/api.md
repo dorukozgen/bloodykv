@@ -9,7 +9,7 @@ may touch files, and `fails { Error }` that it can fail with an [`Error`](#error
 - [Writing](#writing): [WriteTx](#writetx), [Savepoint](#savepoint), [Durability](#durability)
 - [Looking inside](#looking-inside): [Stats](#stats), [TableStats](#tablestats), [Report](#report)
 - [Errors](#errors): [Error](#error), [Damage](#damage), [IoOp](#ioop)
-- [Limits](#limits): [DEFAULT_PAGE_SIZE](#default_page_size), [FORMAT_VERSION](#format_version), [MAX_PAGE_SIZE](#max_page_size), [MAX_TABLE_NAME](#max_table_name), [MAX_VALUE_LEN](#max_value_len), [MIN_PAGE_SIZE](#min_page_size), [max_key_len](#max_key_len)
+- [Versions and limits](#versions-and-limits): [DEFAULT_PAGE_SIZE](#default_page_size), [FORMAT_VERSION](#format_version), [MAX_PAGE_SIZE](#max_page_size), [MAX_TABLE_NAME](#max_table_name), [MAX_VALUE_LEN](#max_value_len), [MIN_PAGE_SIZE](#min_page_size), [VERSION](#version), [max_key_len](#max_key_len)
 
 ## Opening a database
 
@@ -748,7 +748,7 @@ The file operation an [`Error.Io`](#error) came from.
 pub enum IoOp { Open, Lock, Stat, Read, Write, Sync, Map, Resize }
 ```
 
-## Limits
+## Versions and limits
 
 ### DEFAULT_PAGE_SIZE
 
@@ -796,6 +796,14 @@ The smallest page size a database can be created with.
 
 ```blood
 pub const MIN_PAGE_SIZE: u64 = 4096
+```
+
+### VERSION
+
+The version of BloodyKV, such as "0.1.0". What it promises is in docs/releases.md.
+
+```blood
+pub const VERSION: str = "0.1.0"
 ```
 
 ### max_key_len

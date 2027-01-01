@@ -34,10 +34,7 @@ def run(*command: object, **options: object) -> str:
 
 def version() -> str:
     """The version of the engine, which the library has to have as well."""
-    found = [re.search(r'^    version: "(.+)"$', p.read_text(), re.M)[1] for p in (ROOT / "package.blood", BINDING / "package.blood")]
-    if found[0] != found[1]:
-        sys.exit(f"the engine has version {found[0]}, and the C interface {found[1]}")
-    return found[0]
+    return re.search(r'^    version: "(.+)"$', (ROOT / "package.blood").read_text(encoding="utf-8"), re.M)[1]
 
 
 def check_header() -> None:

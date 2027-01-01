@@ -27,6 +27,14 @@ test "set, get, scan and remove, with bytes that are not text" {
     }
 }
 
+test "the version is that of the engine" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (status, text) = t_run(["--version"])
+        assert status == 0 && text == "bloodykv ${bloodykv.VERSION} (file format ${bloodykv.FORMAT_VERSION})\n"
+        assert t_run(["--version", "/a.bkv"]).0 == 2
+    }
+}
+
 test "calls that make no sense print the usage" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let none: Vec<str> = []
