@@ -1,0 +1,16 @@
+# Changelog
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Before 1.0, any
+version may change the API or the file format.
+
+## Unreleased
+
+### Added
+
+- Named tables of ordered binary keys and values in one file.
+- Read transactions on snapshots, and one write transaction at a time.
+- Immediate and deferred commits, savepoints, and transactions larger than their memory budget.
+- Ranges and prefixes from both ends.
+- Verification, statistics and compact copies.
+- A command-line tool, a guide and examples.
+- File format version 1.
