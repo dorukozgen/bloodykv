@@ -10,7 +10,7 @@ lose or damage data stops everything else.
 | [2. B+Tree](#phase-2-btree) | done |
 | [3. Transactions and durability](#phase-3-transactions-and-durability) | done |
 | [4. Snapshots and concurrency](#phase-4-snapshots-and-concurrency) | done |
-| [5. Developer experience](#phase-5-developer-experience) | planned |
+| [5. Developer experience](#phase-5-developer-experience) | in progress |
 | [6. Performance](#phase-6-performance) | planned |
 | [7. Ecosystem](#phase-7-ecosystem) | planned |
 | [Production readiness](#production-readiness) | planned |
@@ -49,10 +49,10 @@ lose or damage data stops everything else.
 
 ## Phase 5: developer experience
 
-- [ ] Named tables, ranges from both ends, prefixes, savepoints, statistics, verification.
-- [ ] A command-line tool to inspect, check and compact a database.
-- [ ] Examples that are compiled and run by the tests.
-- [ ] A reference for the whole API, and a guide to using it well.
+- [x] Named tables, ranges from both ends, prefixes, savepoints, statistics, verification.
+- [x] A command-line tool to inspect, check and compact a database.
+- [x] A guide and examples whose code is compiled and run by the tests.
+- [ ] A reference for the whole API, generated from the source.
 - [ ] Compacting a database in place. Today it is copied into a new file.
 
 ## Phase 6: performance
