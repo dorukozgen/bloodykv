@@ -216,7 +216,7 @@ mod on_lmdb {
 
 mod on_sqlite {
     use super::*;
-    use rusqlite::{params, Connection, OptionalExtension};
+    use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
     /// A connection belongs to one thread, so each call opens its own; that is not timed per
     /// operation, since every call does many.
@@ -229,6 +229,8 @@ mod on_sqlite {
             c.pragma_update(None, "synchronous", "FULL")?;
             c.pragma_update(None, "cache_size", -65536)?;
             c.pragma_update(None, "mmap_size", 32i64 << 30)?;
+            // For several writers, which otherwise fail instead of waiting for each other.
+            c.busy_timeout(std::time::Duration::from_secs(60))?;
             Ok(c)
         }
     }
@@ -303,7 +305,7 @@ mod on_sqlite {
         }
         fn update(&self, n: u64, commit: u64, size: u64) -> Res<()> {
             self.with_writer(|c| {
-                let tx = c.transaction()?;
+                let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 {
                     let mut s = tx.prepare_cached("INSERT OR REPLACE INTO random VALUES (?1, ?2)")?;
                     for j in 0..size {
@@ -325,6 +327,115 @@ mod on_sqlite {
                     }
                 }
                 tx.commit()?;
+                Ok(())
+            })
+        }
+    }
+}
+
+mod on_surrealkv {
+    use super::*;
+    use surrealkv::{Durability, LSMIterator, Mode, Options, Tree, TreeBuilder};
+    use tokio::runtime::Runtime;
+
+    /// A tree has no tables, so the first byte of a key says which one it belongs to. The tree does its
+    /// commits, flushes and compactions on the threads of the runtime.
+    pub struct Surreal {
+        tree: Tree,
+        runtime: Runtime,
+    }
+    const RANDOM: u8 = b'r';
+
+    fn in_table(table: u8, key: Key) -> [u8; 17] {
+        let mut k = [table; 17];
+        k[1..].copy_from_slice(&key);
+        k
+    }
+
+    pub fn open(path: &Path) -> Res<Surreal> {
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+        // As it comes, it caches 32 MiB, which is less than the data, and reads are five times slower. Room
+        // written ahead in the log is meant for commits that are synced, and makes those faster.
+        let options = Options::new().with_block_cache_capacity(1 << 30).with_wal_preallocation(true);
+        let tree = {
+            let _inside = runtime.enter();
+            TreeBuilder::with_options(options).with_path(path.to_path_buf()).build()?
+        };
+        Ok(Surreal { tree, runtime })
+    }
+
+    impl Surreal {
+        pub fn close(self) -> Res<()> {
+            Ok(self.runtime.block_on(self.tree.close())?)
+        }
+        fn write(&self, fill: impl FnOnce(&mut surrealkv::Transaction) -> surrealkv::Result<()>) -> Res<()> {
+            let mut tx = self.tree.begin_with_mode(Mode::WriteOnly)?.with_durability(Durability::Immediate);
+            fill(&mut tx)?;
+            Ok(self.runtime.block_on(tx.commit())?)
+        }
+    }
+
+    impl Engine for Surreal {
+        fn load(&self, table: &'static str, n: u64, random: bool) -> Res<()> {
+            self.write(|tx| {
+                for i in 0..n {
+                    let k = if random { key_of(i) } else { seq_key(i) };
+                    tx.set(&in_table(table.as_bytes()[0], k)[..], &value_of(i)[..])?;
+                }
+                Ok(())
+            })
+        }
+        fn point_reads(&self, n: u64, reads: u64, seed: u64) -> Res<u64> {
+            let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
+            let mut found = 0;
+            for i in 0..reads {
+                let k = in_table(RANDOM, key_of(mix(seed + i) % n));
+                found += tx.get_with(&k[..], |v| v.map_or(0, |v| v[0] as u64 | 1))?;
+            }
+            Ok(found)
+        }
+        fn scan(&self) -> Res<(u64, u64)> {
+            let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
+            let mut all = tx.range(&[RANDOM][..], &[RANDOM + 1][..])?;
+            let (mut count, mut sum) = (0, 0);
+            all.seek_first()?;
+            while all.valid() {
+                count += 1;
+                sum += all.value_ref()?[0] as u64 + all.key().user_key()[1] as u64;
+                all.next()?;
+            }
+            Ok((count, sum))
+        }
+        fn ranges(&self, n: u64, scans: u64) -> Res<()> {
+            let tx = self.tree.begin_with_mode(Mode::ReadOnly)?;
+            for i in 0..scans {
+                let k = in_table(RANDOM, key_of(mix(i) % n));
+                let mut some = tx.range(&k[..], &[RANDOM + 1][..])?;
+                some.seek_first()?;
+                for _ in 0..10 {
+                    if !some.valid() {
+                        break;
+                    }
+                    std::hint::black_box(some.value_ref()?[0]);
+                    some.next()?;
+                }
+            }
+            Ok(())
+        }
+        fn update(&self, n: u64, commit: u64, size: u64) -> Res<()> {
+            self.write(|tx| {
+                for j in 0..size {
+                    let i = mix(commit * size + j);
+                    tx.set(&in_table(RANDOM, key_of(i % n))[..], &value_of(i)[..])?;
+                }
+                Ok(())
+            })
+        }
+        fn remove_half(&self, n: u64) -> Res<()> {
+            self.write(|tx| {
+                for i in 0..n / 2 {
+                    tx.delete(&in_table(RANDOM, key_of(i * 2))[..])?;
+                }
                 Ok(())
             })
         }
@@ -406,6 +517,18 @@ fn run(e: &dyn Engine, out: &Out, n: u64, commits: u64) -> Res<()> {
         out.note(&format!("update {size} per durable commit"), rounds * size, ns, lat, &format!(r#","bytes_written":{}"#, written() - w));
     }
 
+    // Where there is one writer at a time, the threads wait for each other. Otherwise they may share flushes.
+    let (threads, each) = (8u64, commits / 2);
+    let t = Instant::now();
+    let ok = std::thread::scope(|s| {
+        let all: Vec<_> = (1..=threads)
+            .map(|i| s.spawn(move || (0..each).try_for_each(|c| e.update(n, (i << 32) + c, 1))))
+            .collect();
+        all.into_iter().all(|h| matches!(h.join(), Ok(Ok(()))))
+    });
+    let ns = t.elapsed().as_nanos();
+    out.note(&format!("update 1 per durable commit, {threads} threads"), threads * each, ns, vec![], &format!(r#","check":{}"#, ok as u8));
+
     let t = Instant::now();
     e.remove_half(n)?;
     out.note("remove half, one transaction", n / 2, t.elapsed().as_nanos(), vec![], "");
@@ -415,7 +538,7 @@ fn run(e: &dyn Engine, out: &Out, n: u64, commits: u64) -> Res<()> {
 fn main() -> Res<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("usage: rivals redb|lmdb|sqlite DIR [ENTRIES] [COMMITS]");
+        eprintln!("usage: rivals redb|lmdb|sqlite|surrealkv DIR [ENTRIES] [COMMITS]");
         std::process::exit(2);
     }
     let dir = Path::new(&args[2]);
@@ -425,16 +548,18 @@ fn main() -> Res<()> {
         "redb" => (dir.join("bench.redb"), "redb"),
         "lmdb" => (dir.join("lmdb"), "lmdb"),
         "sqlite" => (dir.join("bench.sqlite"), "sqlite"),
+        "surrealkv" => (dir.join("surrealkv"), "surrealkv"),
         other => return Err(format!("no engine called {other}").into()),
     };
     let out = Out(name);
+    // Closing again is not part of the time.
     let reopen = match name {
         "redb" => {
             let db = on_redb::Redb(redb::Database::create(&path)?);
             run(&db, &out, n, commits)?;
             drop(db);
             let t = Instant::now();
-            drop(redb::Database::open(&path)?);
+            let _db = redb::Database::open(&path)?;
             t.elapsed()
         }
         "lmdb" => {
@@ -442,19 +567,31 @@ fn main() -> Res<()> {
             run(&db, &out, n, commits)?;
             db.0.prepare_for_closing().wait();
             let t = Instant::now();
-            on_lmdb::open(&path)?.0.prepare_for_closing().wait();
+            let _db = on_lmdb::open(&path)?;
             t.elapsed()
+        }
+        "surrealkv" => {
+            let db = on_surrealkv::open(&path)?;
+            run(&db, &out, n, commits)?;
+            db.close()?;
+            let t = Instant::now();
+            let db = on_surrealkv::open(&path)?;
+            let took = t.elapsed();
+            db.close()?;
+            took
         }
         _ => {
             let db = on_sqlite::Sqlite(path.clone());
             run(&db, &out, n, commits)?;
             let t = Instant::now();
-            rusqlite::Connection::open(&path)?.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get::<_, i64>(0))?;
+            // The file is only read with the first query.
+            let db = rusqlite::Connection::open(&path)?;
+            db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get::<_, i64>(0))?;
             t.elapsed()
         }
     };
     let rss = proc_field("/proc/self/status", "VmHWM");
-    let extra = format!(r#","file_bytes":{},"peak_rss_kib":{rss}"#, size_of(&path));
+    let extra = format!(r#","file_bytes":{},"peak_rss_kib":{rss},"bytes_in_all":{}"#, size_of(&path), written());
     out.note("reopen", 1, reopen.as_nanos(), vec![], &extra);
     Ok(())
 }

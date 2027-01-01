@@ -15,7 +15,7 @@ version may change the API or the file format.
 - Verification, statistics and compact copies.
 - A command-line tool, a guide and examples.
 - A C interface, as a static or a shared library with a generated header.
-- A benchmark suite that runs the same workloads on LMDB, redb and SQLite.
+- A benchmark suite that runs the same workloads on LMDB, redb, SQLite and SurrealKV.
 - File format version 1.
 
 ### Fixed
