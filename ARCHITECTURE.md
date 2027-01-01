@@ -50,6 +50,9 @@ trait is resolved at compile time and costs nothing at run time.
 Everything in `src/page`, `src/space` and `src/btree` is computation on bytes.
 It does no I/O and can be tested, and is, without a file.
 
+The [C interface](docs/c.md) in `bindings/c` is a package of its own on top of this, and uses
+nothing that is not open to every other program.
+
 ## Pages and references
 
 The file is an array of pages. A committed page never changes: a transaction
