@@ -10,6 +10,7 @@ target/
 # Databases and benchmark output created while developing
 *.bkv
 /bench-out/
+/.kill-*/
 
 # Editors and operating systems
 .DS_Store

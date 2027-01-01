@@ -1,0 +1,42 @@
+/// Commits until it is killed: see `tests/kill.py`. It prints the number of the commit it opens the
+/// database at, and then that of each commit that is durable.
+namespace bloodykv_writer
+
+priv fn say(version: u64) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$version\n") }
+
+/// Writes the number of the commit under the key `newest` and some others, and a long value.
+priv fn fill(mut tx: bloodykv.WriteTx, mut rng: std.rand.Rng) needs { std.sys.Fs } fails { bloodykv.Error } {
+    let t = tx.ensure_table("t")?
+    let number = "${tx.version() + 1}"
+    for _ in 0..1 + rng.below(30) { let _ = tx.insert(t, "key ${rng.below(2000)}", number)? }
+    let long: Vec<u8> = Vec.filled(rng.below(20_000), rng.below(256).to_u8())
+    let _ = tx.insert(t, "long ${rng.below(5)}", long)?
+    let _ = tx.insert(t, "newest", number)?
+}
+
+priv fn write_on(path: str, seed: u64) needs { std.sys.Fs, std.sys.Stdio } fails { bloodykv.Error } {
+    let rng = std.rand.seeded(seed)
+    let db = bloodykv.Database.open(path)?
+    defer { let _ = try bloodykv.Database.close(move db) }
+    say(db.stats()?.version)
+    loop {
+        let tx = db.begin_write()?
+        if (try fill(mut tx, mut rng)) is .Err(e) { tx.rollback(); fail e }
+        let how: bloodykv.Durability = match rng.below(4) { 0 => .Deferred, 1 => .Immediate, _ => .SingleFlush }
+        let version = tx.commit_with(how)?
+        if !(how is .Deferred) { say(version) }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: bloodykv_writer FILE SEED")
+        return 2
+    }
+    if (try write_on(args[0], std.num.parse_u64(args[1]) ?? 0)) is .Err(e) {
+        std.sys.Stdio.eprintln("bloodykv_writer: $e")
+        return 1
+    }
+    0
+}

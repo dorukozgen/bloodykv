@@ -92,6 +92,7 @@ blood test
 blood lint
 python3 tests/mutants.py
 python3 tests/format.py
+python3 tests/kill.py
 ```
 
 - [ARCHITECTURE.md](ARCHITECTURE.md): how it works and why it is safe

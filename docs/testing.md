@@ -6,6 +6,7 @@ blood test -k "power loss" --seeds 200       # one group of tests, with more his
 blood test --release                         # the optimized build
 python3 tests/mutants.py                     # do the tests notice a broken engine?
 python3 tests/format.py                      # does a reader that shares no code agree with the engine?
+python3 tests/kill.py                        # does a database survive programs that are killed?
 ```
 
 Tests whose name ends in random histories take a seed. By default they run with seeds 0 to 7; a
@@ -40,6 +41,10 @@ database holds.
 tests count flushes, and one puts back, page by page, what a lost session had written to the same places
 under the same commit number.
 
+**Killed programs** (`tests/kill.py`). A program commits without a pause to a file on a real file system,
+and is killed after a fraction of a second, a hundred times a second for twenty seconds. Each time the file
+has to verify, be no older than the last commit the program spoke of, and hold what that commit wrote.
+
 **Failed flushes** (`tests/crash_tests.blood`). Linux goes on showing what it could not write, and never
 writes it. So each disk operation of a short history fails once, the database is opened again as by a
 program that was started again, commits some more, and then loses power anywhere after the new start.
@@ -62,9 +67,10 @@ of the 645,827 states it can reach. In a second run with 1,145,156 states, a flu
 stopped, and starts again on a system that kept running. Fourteen ways of getting the protocol wrong are
 checked to be caught.
 
-**Platforms and sanitizers.** CI runs the tests on Linux on x86-64 and arm64 and on macOS on arm64. On
-Linux it also runs them under the address and undefined behavior sanitizers, and the tests with threads
-under the thread sanitizer.
+**Platforms and sanitizers.** CI runs the test suite, the reader in Python and the killed programs on Linux
+on x86-64 and arm64 and on macOS on arm64. On Linux on x86-64 it also tries more histories and the broken
+engines below, and runs the suite under the address and undefined behavior sanitizers, and the tests with
+threads under the thread sanitizer.
 
 ## Power loss
 
