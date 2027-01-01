@@ -1,0 +1,59 @@
+/// Structural checks on pages read from a file. A page that passes can be searched, walked and
+/// edited without any step leaving its bounds, whoever wrote it; a page that does not is reported
+/// as damage, never trapped on.
+namespace bloodykv
+
+/// What is wrong with the B+Tree node `p`, if anything: its header, its slots, every cell's bounds,
+/// every reference's range and the order of its keys.
+priv fn node_damage(p: [u8], page_count: u64) -> Option<Damage> {
+    let kind = page_kind(p)
+    let level = page_level(p)
+    let branch = kind == KIND_BRANCH
+    if !branch && kind != KIND_LEAF { return .Some(Damage.Kind) }
+    if level > MAX_LEVEL || branch != (level > 0) { return .Some(Damage.Kind) }
+
+    let prefix = node_prefix_len(p)
+    let count = node_count(p)
+    let heap = node_heap(p)
+    let slots = PAGE_HEADER + prefix
+    let slots_end = slots + count * SLOT_SIZE
+    if slots_end + heap > p.len() || node_dead(p) > heap { return .Some(Damage.Layout) }
+    let heap_at = p.len() - heap
+
+    if branch {
+        if !ref_in_file(page_link(p), page_count) { return .Some(Damage.Reference) }
+    } else if page_link(p) != 0 {
+        return .Some(Damage.Layout)
+    }
+
+    let live: u64 = 0
+    for i in 0..count {
+        let s = slots + i * SLOT_SIZE
+        let at = u16_at(p, s)
+        let body = at + u16_at(p, s + 2)
+        let fixed = if branch { CHILD_SIZE } else { VALUE_TAG }
+        if at < heap_at || body + fixed > p.len() { return .Some(Damage.Layout) }
+        if branch {
+            if !ref_in_file(std.bytes.load_u64_le(p, body), page_count) { return .Some(Damage.Reference) }
+            live += body - at + CHILD_SIZE
+        } else {
+            let tag = std.bytes.load_u16_le(p, body)
+            let long = (tag & TAG_LONG) != 0
+            let size = if long { LONG_BODY } else { tag.to_u64() }
+            if body + VALUE_TAG + size > p.len() { return .Some(Damage.Layout) }
+            if long {
+                if tag != (TAG_LONG | LONG_BODY.to_u16()) { return .Some(Damage.Layout) }
+                let head = ref_number(std.bytes.load_u64_le(p, body + VALUE_TAG))
+                let len = std.bytes.load_u64_le(p, body + VALUE_TAG + 8)
+                if len > MAX_VALUE_LEN || head < FIRST_PAGE || head >= page_count
+                    || overflow_pages(len, p.len()) > page_count - head { return .Some(Damage.Reference) }
+            }
+            live += body - at + VALUE_TAG + size
+        }
+        let suffix = p[at..body]
+        if std.bytes.load_u32_le(p, s + 4) != key_head(suffix) { return .Some(Damage.Layout) }
+        if i > 0 && !(std.bytes.cmp(node_suffix(p, i - 1), suffix) is .Less) { return .Some(Damage.Layout) }
+    }
+    if live != heap - node_dead(p) { return .Some(Damage.Layout) }
+    .None
+}

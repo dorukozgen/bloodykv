@@ -1,0 +1,295 @@
+/// Slotted B+Tree nodes: sorted cells in one page, with the bytes all keys share stored once.
+///
+///   header | shared prefix | slots, growing up ->   free   <- cells, growing down
+///
+/// A slot holds the cell's offset, the length of its key suffix and the suffix's first four bytes
+/// as a number. Most steps of a binary search end at that number, inside the slot array, without
+/// touching the cell. A cell is the key suffix followed by its payload: a child reference in a
+/// branch, a length tag and the value in a leaf. A branch keeps its leftmost child in the header
+/// link; the key of every other child is the smallest key that child may hold.
+///
+/// Nothing here allocates, does I/O or knows about trees. Pages read from a file must pass
+/// `node_damage` first: these functions trust the layout and trap on a lie.
+namespace bloodykv
+
+/// The length tag before every leaf value.
+priv const VALUE_TAG: u64 = 2
+/// Set in the tag when the cell holds a reference and a length instead of the value.
+priv const TAG_LONG: u16 = 0x8000
+/// What a long value leaves in its leaf: the reference to its first page and its length.
+priv const LONG_BODY: u64 = 16
+priv const LONG_PAYLOAD: u64 = VALUE_TAG + LONG_BODY
+
+/// Where a key is, or would go.
+@derive(Copy, Eq, Show)
+priv struct Spot { at: u64, hit: bool }
+
+/// What a leaf cell says about its value.
+@derive(Copy, Eq)
+priv enum Stored {
+    /// The value's bytes are `at..at + len` of the same page.
+    Inline { at: u64, len: u64 }
+    /// The value has pages of its own, starting at `head`.
+    Long { head: u64, len: u64 }
+}
+
+@inline(always)
+priv fn u16_at(p: [u8], at: u64) -> u64 { std.bytes.load_u16_le(p, at).to_u64() }
+@inline(always)
+priv fn set_u16(mut p: [u8], at: u64, n: u64) { std.bytes.store_u16_le_slice(mut p, at, n.to_u16()) }
+
+@inline(always)
+priv fn node_count(p: [u8]) -> u64 { u16_at(p, AT_COUNT) }
+@inline(always)
+priv fn node_prefix_len(p: [u8]) -> u64 { u16_at(p, AT_PREFIX) }
+@inline(always)
+priv fn node_prefix(p: [u8]) -> [u8] { p[PAGE_HEADER..PAGE_HEADER + node_prefix_len(p)] }
+/// Bytes at the end of the page that belong to cells, dead ones included.
+@inline(always)
+priv fn node_heap(p: [u8]) -> u64 { u16_at(p, AT_HEAP) }
+/// Bytes of the heap no live cell uses.
+@inline(always)
+priv fn node_dead(p: [u8]) -> u64 { u16_at(p, AT_DEAD) }
+@inline(always)
+priv fn slot_at(p: [u8], i: u64) -> u64 { PAGE_HEADER + node_prefix_len(p) + i * SLOT_SIZE }
+
+@inline(always)
+priv fn node_suffix(p: [u8], i: u64) -> [u8] {
+    let s = slot_at(p, i)
+    let at = u16_at(p, s)
+    p[at..at + u16_at(p, s + 2)]
+}
+
+/// Where cell `i`'s payload starts.
+@inline(always)
+priv fn node_payload_at(p: [u8], i: u64) -> u64 {
+    let s = slot_at(p, i)
+    u16_at(p, s) + u16_at(p, s + 2)
+}
+
+@inline
+priv fn payload_len(p: [u8], at: u64) -> u64 {
+    if page_kind(p) == KIND_BRANCH { return CHILD_SIZE }
+    let tag = std.bytes.load_u16_le(p, at)
+    if (tag & TAG_LONG) != 0 { LONG_PAYLOAD } else { VALUE_TAG + tag.to_u64() }
+}
+
+@inline
+priv fn node_cell_len(p: [u8], i: u64) -> u64 {
+    u16_at(p, slot_at(p, i) + 2) + payload_len(p, node_payload_at(p, i))
+}
+
+/// Writes the whole key of cell `i` over what `out` held.
+priv fn node_key_into(p: [u8], i: u64, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_bytes(node_prefix(p))
+    out.push_bytes(node_suffix(p, i))
+}
+
+/// Free bytes between the slots and the cells.
+@inline
+priv fn node_gap(p: [u8]) -> u64 {
+    p.len() - node_heap(p) - slot_at(p, node_count(p))
+}
+
+/// Free bytes the node would have after dropping its dead ones.
+@inline
+priv fn node_room(p: [u8]) -> u64 { node_gap(p) + node_dead(p) }
+
+/// Bytes in use after the header: how full the node is, for split and merge decisions.
+@inline
+priv fn node_used(p: [u8]) -> u64 { p.len() - PAGE_HEADER - node_room(p) }
+
+/// The first four bytes of `key` as a number that sorts the way the bytes do.
+@inline(always)
+priv fn key_head(key: [u8]) -> u32 {
+    let n = key.len()
+    if n >= 4 { return std.bytes.load_u32_be(key, 0) }
+    let h: u32 = 0
+    if n > 0 { h = key[0].to_u32() << 24 }
+    if n > 1 { h |= key[1].to_u32() << 16 }
+    if n > 2 { h |= key[2].to_u32() << 8 }
+    h
+}
+
+/// The first cell whose key is not below `key`, and whether it is that very key.
+priv fn node_find(p: [u8], key: [u8]) -> Spot {
+    let count = node_count(p)
+    let prefix = node_prefix(p)
+    let shared = std.bytes.common_prefix_len(key, prefix)
+    if shared < prefix.len() {
+        let after = shared < key.len() && key[shared] > prefix[shared]
+        return Spot { at: if after { count } else { 0 }, hit: false }
+    }
+    let rest = key[shared..]
+    let head = key_head(rest)
+    let base = PAGE_HEADER + shared
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        let s = base + mid * SLOT_SIZE
+        let h = std.bytes.load_u32_le(p, s + 4)
+        if h < head {
+            lo = mid + 1
+        } else if h > head {
+            hi = mid
+        } else {
+            let at = u16_at(p, s)
+            match std.bytes.cmp(p[at..at + u16_at(p, s + 2)], rest) {
+                .Less => lo = mid + 1
+                .Greater => hi = mid
+                .Equal => return Spot { at: mid, hit: true }
+            }
+        }
+    }
+    Spot { at: lo, hit: false }
+}
+
+/// Which child of a branch covers `key`: 0 is the leftmost, `i` the child of cell `i - 1`.
+@inline
+priv fn branch_find(p: [u8], key: [u8]) -> u64 {
+    let spot = node_find(p, key)
+    if spot.hit { spot.at + 1 } else { spot.at }
+}
+
+@inline
+priv fn branch_child(p: [u8], child: u64) -> u64 {
+    if child == 0 { page_link(p) } else { std.bytes.load_u64_le(p, node_payload_at(p, child - 1)) }
+}
+
+@inline
+priv fn branch_set_child(mut p: [u8], child: u64, r: u64) {
+    if child == 0 {
+        page_set_link(mut p, r)
+    } else {
+        let at = node_payload_at(p, child - 1)
+        std.bytes.store_u64_le_slice(mut p, at, r)
+    }
+}
+
+@inline
+priv fn leaf_stored(p: [u8], i: u64) -> Stored {
+    let at = node_payload_at(p, i)
+    let tag = std.bytes.load_u16_le(p, at)
+    if (tag & TAG_LONG) == 0 { return .Inline { at: at + VALUE_TAG, len: tag.to_u64() } }
+    .Long {
+        head: std.bytes.load_u64_le(p, at + VALUE_TAG),
+        len: std.bytes.load_u64_le(p, at + VALUE_TAG + 8),
+    }
+}
+
+/// Makes `p` an empty node whose keys will all start with `prefix_a` followed by `prefix_b`.
+priv fn node_begin(mut p: [u8], kind: u8, level: u8, prefix_a: [u8], prefix_b: [u8]) {
+    std.slice.fill(mut p[..PAGE_HEADER], 0)
+    p[AT_KIND] = kind
+    p[AT_LEVEL] = level
+    let split = PAGE_HEADER + prefix_a.len()
+    let end = split + prefix_b.len()
+    let _ = std.slice.copy_bytes(mut p[PAGE_HEADER..split], prefix_a)
+    let _ = std.slice.copy_bytes(mut p[split..end], prefix_b)
+    set_u16(mut p, AT_PREFIX, end - PAGE_HEADER)
+}
+
+/// Opens a cell at slot `at` for a key ending in `suffix` and `payload` more bytes, and answers
+/// where the payload goes, or `.None` when the gap is too small for it.
+priv fn node_open_cell(mut p: [u8], at: u64, suffix: [u8], payload: u64) -> Option<u64> {
+    let size = suffix.len() + payload
+    if node_gap(p) < size + SLOT_SIZE { return .None }
+    let count = node_count(p)
+    let s = slot_at(p, at)
+    std.slice.copy_within(mut p, s + SLOT_SIZE, s, (count - at) * SLOT_SIZE)
+    let heap = node_heap(p) + size
+    let cell = p.len() - heap
+    set_u16(mut p, AT_HEAP, heap)
+    set_u16(mut p, AT_COUNT, count + 1)
+    set_u16(mut p, s, cell)
+    set_u16(mut p, s + 2, suffix.len())
+    std.bytes.store_u32_le_slice(mut p, s + 4, key_head(suffix))
+    let body = cell + suffix.len()
+    let _ = std.slice.copy_bytes(mut p[cell..body], suffix)
+    .Some(body)
+}
+
+/// Closes cell `i`. Its bytes are dead until the node is rebuilt, unless they were the last
+/// ones handed out.
+priv fn node_remove_cell(mut p: [u8], i: u64) {
+    let size = node_cell_len(p, i)
+    let s = slot_at(p, i)
+    let cell = u16_at(p, s)
+    let count = node_count(p)
+    std.slice.copy_within(mut p, s, s + SLOT_SIZE, (count - i - 1) * SLOT_SIZE)
+    set_u16(mut p, AT_COUNT, count - 1)
+    if count == 1 {
+        set_u16(mut p, AT_HEAP, 0)
+        set_u16(mut p, AT_DEAD, 0)
+    } else if cell == p.len() - node_heap(p) {
+        set_u16(mut p, AT_HEAP, node_heap(p) - size)
+    } else {
+        set_u16(mut p, AT_DEAD, node_dead(p) + size)
+    }
+}
+
+/// How many leading bytes the keys of cells `from..to` share. A lone cell keeps the prefix it
+/// has: a prefix as long as its whole key would only have to be undone by the next insert.
+priv fn node_shared(p: [u8], from: u64, to: u64) -> u64 {
+    let have = node_prefix_len(p)
+    if to < from + 2 { return have }
+    have + std.bytes.common_prefix_len(node_suffix(p, from), node_suffix(p, to - 1))
+}
+
+/// Starts `out` as a node like `src`, with the first `shared` bytes of cell `i`'s key as prefix.
+priv fn node_begin_like(mut out: [u8], src: [u8], i: u64, shared: u64) {
+    let have = node_prefix(src)
+    if shared <= have.len() {
+        node_begin(mut out, page_kind(src), page_level(src), have[..shared], [])
+    } else {
+        node_begin(mut out, page_kind(src), page_level(src), have, node_suffix(src, i)[..shared - have.len()])
+    }
+}
+
+/// Appends the cells `from..to` of `src`, whose keys all start with the prefix `out` was given.
+/// The caller has checked that they fit.
+priv fn node_append_cells(mut out: [u8], src: [u8], from: u64, to: u64) {
+    let have = node_prefix(src)
+    let shared = node_prefix_len(out)
+    let count = node_count(out)
+    let heap = node_heap(out)
+    let s = slot_at(out, count)
+    for i in from..to {
+        let suffix = node_suffix(src, i)
+        let at = node_payload_at(src, i)
+        let body = src[at..at + payload_len(src, at)]
+        let lead = if shared < have.len() { have[shared..] } else { [] }
+        let rest = if shared > have.len() { suffix[shared - have.len()..] } else { suffix }
+        let key_len = lead.len() + rest.len()
+        heap += key_len + body.len()
+        let cell = out.len() - heap
+        let _ = std.slice.copy_bytes(mut out[cell..cell + lead.len()], lead)
+        let _ = std.slice.copy_bytes(mut out[cell + lead.len()..cell + key_len], rest)
+        let _ = std.slice.copy_bytes(mut out[cell + key_len..cell + key_len + body.len()], body)
+        set_u16(mut out, s, cell)
+        set_u16(mut out, s + 2, key_len)
+        let head = key_head(out[cell..cell + key_len])
+        std.bytes.store_u32_le_slice(mut out, s + 4, head)
+        s += SLOT_SIZE
+        count += 1
+    }
+    set_u16(mut out, AT_COUNT, count)
+    set_u16(mut out, AT_HEAP, heap)
+}
+
+/// What [[node_used]] would be if the prefix were `shared` bytes long.
+@inline
+priv fn node_used_with(p: [u8], shared: u64) -> u64 {
+    let have = node_prefix_len(p)
+    node_used(p) + node_count(p) * have + shared - have - node_count(p) * shared
+}
+
+/// Writes `src` into `out` without its dead bytes, with the first `shared` bytes of every key as
+/// the prefix.
+priv fn node_rebuild(mut out: [u8], src: [u8], shared: u64) {
+    node_begin_like(mut out, src, 0, shared)
+    page_set_link(mut out, page_link(src))
+    node_append_cells(mut out, src, 0, node_count(src))
+}
