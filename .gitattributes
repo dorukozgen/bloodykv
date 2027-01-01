@@ -1,3 +1,2 @@
 * text=auto eol=lf
-*.blood text eol=lf linguist-language=Rust
 *.bkv binary
