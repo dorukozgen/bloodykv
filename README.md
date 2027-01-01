@@ -88,10 +88,10 @@ The [benchmark documentation](benchmarks/README.md) has all results, says how th
 
 ## Quick Start
 
-Add the package to yours. There are no releases yet, so pin a commit:
+Add the package to yours:
 
 ```sh
-blood pkg add github:dorukozgen/bloodykv@COMMIT --caps Fs
+blood pkg add github:dorukozgen/bloodykv@v0.1.0 --caps Fs
 ```
 
 ### Basic Usage

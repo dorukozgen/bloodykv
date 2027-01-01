@@ -35,6 +35,7 @@ them.
 
 | BloodyKV | File format | Blood |
 |---|---|---|
+| 0.1.0 | 1 | 0.0.30 |
 
 Blood changes from version to version too. Others than the one in the table may work, but are not tested.
 
