@@ -280,8 +280,8 @@ An error says what the caller may do next:
 | Error | The transaction | The handle |
 |---|---|---|
 | a mistake in the call, such as `KeyTooLarge` | goes on | as before |
-| `Corrupt` while changing something | can only be rolled back | as before |
-| `DiskFull`, or `Io` on a write | rolled back | as before |
+| `Corrupt`, `DiskFull` or `Io` while changing something | can only be ended: everything else fails with the same error | as before |
+| the same from a commit | rolled back | as before |
 | `Io` on a flush | rolled back | reads only, until reopened |
 | `CommitUnknown` | stored or not: reopening tells | reads only, until reopened |
 

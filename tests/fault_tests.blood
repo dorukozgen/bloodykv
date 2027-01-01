@@ -137,3 +137,116 @@ test "every disk operation fails once: I/O errors" (seed: u64) {
 test "every disk operation fails once: disk full" (seed: u64) {
     provide { std.sys.MemFs } { assert t_fail_everywhere(seed + 50, std.os.ENOSPC)? > 10 }
 }
+
+/// A system that does not let the file be mapped while `refuses` is set, as if memory had run out.
+priv layer UnmappableFs(refuses: Shared<Atomic<bool>>): std.sys.Fs needs { std.sys.Fs } {
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } {
+        if refuses.with({ r => r.load(.Relaxed) }) { fail std.sys.io_of(std.os.ENOMEM, "") }
+        std.sys.Fs.mmap_ro_fd(fd)?
+    }
+    ..
+}
+
+priv fn t_fails<T>(r: Result<T, Error>, why: Error) -> bool { r is .Err(e) && e == why }
+
+/// Tries everything there is to do with a write transaction, except to end it.
+priv fn t_refuses_all(mut tx: WriteTx, t: Table, mark: Savepoint, why: Error) needs { std.sys.Fs } {
+    let k: [u8] = b"k"
+    assert t_fails(try tx.has_table("t"), why) && t_fails(try tx.table_names(), why)
+    assert t_fails(try tx.open_table("t"), why) && t_fails(try tx.open_table("none"), why)
+    assert t_fails(try tx.create_table("new"), why) && t_fails(try tx.ensure_table("t"), why)
+    assert t_fails(try tx.drop_table("t"), why) && t_fails(try tx.clear_table(t), why)
+    assert t_fails(try tx.contains(t, k), why) && t_fails(try tx.len(t), why)
+    assert (try tx.get(t, k)) is .Err(e) && e == why
+    assert (try tx.iter(t)) is .Err(e) && e == why
+    assert (try tx.prefix(t, k)) is .Err(e) && e == why
+    assert (try tx.range(t, .Unbounded, .Excluded { key: k })) is .Err(e) && e == why
+    assert t_fails(try tx.insert(t, k, k), why) && t_fails(try tx.insert_new(t, k, k), why)
+    assert t_fails(try tx.update(t, k, k), why) && t_fails(try tx.remove(t, k), why)
+    assert t_fails(try tx.savepoint(), why) && t_fails(try tx.restore(mark), why)
+}
+
+/// A database whose transactions write everything ahead, so that each change goes to the disk at once.
+priv fn t_eager() -> Database needs { std.sys.Fs } fails { Error } {
+    let db = Database.open_with(DISK_PATH, Options { max_dirty_bytes: 1 })?
+    errdefer { let _ = try Database.close(move db) }
+    db.write { mut tx =>
+        let t = tx.ensure_table("t")?
+        let _ = tx.insert(t, b"k", b"old")?
+    }?
+    db
+}
+
+/// Changes a transaction until that fails, and looks at what it is good for then. Answers the failure, or
+/// `.None` if the disk failed at another time.
+priv fn t_break(commit: bool) -> Option<Error> needs { std.sys.Fs } fails { Error } {
+    let db = t_eager()?
+    defer { let _ = try Database.close(move db) }
+    let why: Option<Error> = .None
+    let tx = db.begin_write()?
+    if (try tx.open_table("t")) is .Ok(t) && (try tx.savepoint()) is .Ok(mark) {
+        for n in 0u64..4 {
+            let long: Vec<u8> = Vec.filled(9000, n.to_u8())
+            if (try tx.insert(t, "key $n", long)) is .Err(e) {
+                t_refuses_all(mut tx, t, mark, e)
+                why = .Some(e)
+                break
+            }
+        }
+    }
+    if why is .Some(e) && commit { assert (try tx.commit()) == .Err(e) } else { tx.rollback() }
+    // Nobody sees anything of it, and the next one works.
+    db.write { mut tx =>
+        let t = tx.open_table("t")?
+        assert tx.len(t)? == 1 && tx.get(t, b"k")? is .Some(v) && v.eq(b"old")
+        let _ = tx.insert(t, b"k", b"old")?
+    }?
+    let _ = db.verify()?
+    why
+}
+
+priv fn t_break_at(at: u64, code: i32) -> Option<Error> needs { std.sys.Fs } {
+    let r = t_recorder(DiskFault { at, code })
+    let why = provide { std.sys.MemFs, RecordedFs(r) } {
+        match (try t_break(at % 2 == 0)) { .Ok(why) => why, .Err(_) => Option<Error>.None }
+    }
+    let _ = t_recorded(move r)
+    why
+}
+
+test "a change that fails half way leaves nothing to do but to end the transaction" {
+    provide { std.sys.MemFs } {
+        for code in [std.os.ENOSPC, std.os.EIO] {
+            let broken: u64 = 0
+            for at in 1u64..60 {
+                let .Some(e) = t_break_at(at, code) else { continue }
+                assert if code == std.os.ENOSPC { e is .DiskFull } else { e is .Io { .. } }
+                broken += 1
+            }
+            // Each of the four changes goes to the disk.
+            assert broken >= 4
+        }
+    }
+}
+
+priv fn t_break_by_map(refuses: Shared<Atomic<bool>>) needs { std.sys.Fs } fails { Error } {
+    let db = t_eager()?
+    defer { let _ = try Database.close(move db) }
+    let tx = db.begin_write()?
+    defer WriteTx.rollback(move tx)
+    let t = tx.open_table("t")?
+    let mark = tx.savepoint()?
+    refuses.with { r => r.store(true, .Relaxed) }
+    let failed = try tx.insert(t, b"new", b"entry")
+    refuses.with { r => r.store(false, .Relaxed) }
+    let why = Error.Io { op: .Map, code: std.os.ENOMEM }
+    assert t_fails(failed, why)
+    t_refuses_all(mut tx, t, mark, why)
+}
+
+test "a change that fails half way because the file cannot be mapped" {
+    let refuses = Shared.new_atomic(false)
+    let done = provide { std.sys.MemFs, UnmappableFs(refuses) } { try t_break_by_map(refuses) }
+    refuses.release_atomic()
+    done?
+}

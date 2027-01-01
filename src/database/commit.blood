@@ -126,7 +126,7 @@ priv fn tx_store(mut tx: WriteTx, how: Durability) -> bool needs { std.sys.Fs } 
 /// Gives every changed page its place, stores the changed tables in the catalog and plans the
 /// free-space log. Answers `.None` if nothing changed.
 priv fn tx_prepare(mut tx: WriteTx, mut out: Vec<Outgoing>) -> Option<SpacePlan> fails { Error } {
-    if tx.broken is .Some(e) { fail e }
+    check_whole(tx)?
     space_unpark(mut tx.work.space, mut tx.work.claims)?
     for i in 0..tx.tables.len() {
         if tx.tables[i].gone { continue }
@@ -277,10 +277,11 @@ priv fn tx_write_ahead_now(mut tx: WriteTx) needs { std.sys.Fs } fails { Error }
     tx.catalog.root = work_place(mut tx.work, tx.catalog.root, false, mut out)?
     let page_count = tx.work.space.page_count
     tx_write_pages(mut tx, mut out, page_count)?
-    tx.work.base.page_count = page_count
     let live_maps = tx.inner.with { i => i.traits.live_maps }
     if !live_maps || tx.work.base.map.len() < page_count * work_page_size(tx.work) {
         let map = tx.inner.with { i => try file_map(i.file) }?
         unmap(move std.mem.replace(mut tx.work.base.map, move map))
     }
+    // No page counts as readable before there is a mapping that has it.
+    tx.work.base.page_count = page_count
 }

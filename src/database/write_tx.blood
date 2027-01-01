@@ -25,6 +25,10 @@ pub struct Savepoint { priv tx: u64, priv id: u64 }
 /// The write transaction. It sees its own changes at once; nobody else sees any of them until it
 /// commits, and then sees all of them. It must be ended with [[WriteTx.commit]] or
 /// [[WriteTx.rollback]]: a program that forgets does not compile.
+///
+/// A change that fails for another reason than a mistake in the call, such as a full disk, leaves the
+/// transaction half changed. From then on everything fails with the same error, a commit included, and
+/// all that is left to do is to end it.
 pub linear struct WriteTx {
     priv inner: Shared<Inner>
     priv work: Work
@@ -88,6 +92,11 @@ priv fn check_name(name: str) fails { Error } {
     if name.is_empty() || name.len() > MAX_TABLE_NAME { fail Error.InvalidTableName }
 }
 
+/// Fails if a change did not get to its end. Parts of the trees may then lead nowhere, so that not even
+/// reading makes sense any more.
+@inline
+priv fn check_whole(tx: WriteTx) fails { Error } { if tx.broken is .Some(e) { fail e } }
+
 /// Runs a change to the trees. If it fails the transaction is broken: some pages may have been
 /// changed and others not, so nothing may be stored from it any more.
 @inline
@@ -103,6 +112,7 @@ priv fn tx_guard<R>(mut tx: WriteTx, move r: Result<R, Error>) -> R fails { Erro
 
 /// The table called `name`, or `TableNotFound`.
 pub fn WriteTx.open_table(mut tx: WriteTx, name: str) -> Table fails { Error } {
+    check_whole(tx)?
     if tx.names.get_view_str(name) is .Some(i) { return Table { tx: tx.id, index: i } }
     let .Some(tree) = catalog_find(tx, tx.catalog, name)? else { fail Error.TableNotFound }
     tx_add_table(mut tx, name, tree)
@@ -144,14 +154,19 @@ pub fn WriteTx.drop_table(mut tx: WriteTx, name: str) fails { Error } {
 
 /// Whether there is a table called `name`.
 pub fn WriteTx.has_table(tx: WriteTx, name: str) -> bool fails { Error } {
+    check_whole(tx)?
     tx.names.contains_str(name) || tree_contains(tx, tx.catalog, name)?
 }
 
 /// The names of all tables, in byte order.
-pub fn WriteTx.table_names(tx: WriteTx) -> Vec<str> fails { Error } { catalog_names(tx, tx.catalog)? }
+pub fn WriteTx.table_names(tx: WriteTx) -> Vec<str> fails { Error } {
+    check_whole(tx)?
+    catalog_names(tx, tx.catalog)?
+}
 
 @inline
 priv fn write_index(tx: WriteTx, table: Table) -> u64 fails { Error } {
+    check_whole(tx)?
     if table.tx != tx.id || tx.tables[table.index].gone { fail Error.StaleTable }
     table.index
 }
@@ -236,7 +251,7 @@ pub fn WriteTx.prefix(tx: view WriteTx, table: Table, prefix: [u8]) -> Range fro
 /// Marks this point of the transaction, for [[WriteTx.restore]] to go back to. Changes made so
 /// far are written to the file, though not yet committed, so a savepoint is not free.
 pub fn WriteTx.savepoint(mut tx: WriteTx) -> Savepoint needs { std.sys.Fs } fails { Error } {
-    if tx.broken is .Some(e) { fail e }
+    check_whole(tx)?
     tx_write_ahead(mut tx)?
     let trees: Vec<(Tree, Tree, bool)> = []
     for t in tx.tables { trees.push((t.tree, t.saved, t.gone)) }
@@ -249,7 +264,7 @@ pub fn WriteTx.savepoint(mut tx: WriteTx) -> Savepoint needs { std.sys.Fs } fail
 /// Undoes every change made since `to`. The savepoint can be used again; later ones cannot, and
 /// neither can handles to tables opened after it.
 pub fn WriteTx.restore(mut tx: WriteTx, to: Savepoint) fails { Error } {
-    if tx.broken is .Some(e) { fail e }
+    check_whole(tx)?
     let at = tx.marks.view_of().partition_point { m => m.id < to.id }
     if to.tx != tx.id || at == tx.marks.len() || tx.marks[at].id != to.id { fail Error.StaleSavepoint }
     frames_reset(mut tx.work.frames)

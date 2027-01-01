@@ -25,3 +25,6 @@ version may change the API or the file format.
 - On a failing disk, long values and large pages of deferred commits could be read with wrong bytes in
   them. That now fails with `Corrupt`.
 - Closing a handle that has stopped writing says so if deferred commits are lost.
+- A transaction could still be used after one of its changes had failed half way, as on a full disk. It then
+  reported damage that was not there, or stopped the program. Now everything but ending it fails with the error
+  of that change.
