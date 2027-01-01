@@ -1,0 +1,173 @@
+/// Files that are not what they were. Whatever is wrong with a file, the engine must say so or
+/// not be affected by it; it must never trap, and never answer with data nobody stored.
+namespace bloodykv
+
+/// A small database in which every kind of page occurs, as the bytes of its file. Its two last
+/// commits are deep enough in its history to have reused pages.
+priv fn t_sample(rounds: u64) -> (Vec<u8>, T_World) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        let rng = std.rand.seeded(5)
+        let world = t_world()
+        let db = Database.open(DISK_PATH)?
+        {
+            defer { let _ = try Database.close(move db) }
+            for _ in 0..rounds {
+                let tx = db.begin_write()?
+                let ok = (try t_change(mut tx, mut world, mut rng, T_Shape { keys: 250, steps: 40, long_in: 30 })).is_ok()
+                let _ = tx.commit()?
+                assert ok
+            }
+        }
+        (std.sys.Fs.read(DISK_PATH)?, world)
+    }
+}
+
+/// What a reader that only uses the public API gets out of a file.
+@derive(Copy, Eq, Show)
+priv enum T_Verdict { Same, Older, Reported { page: u64 } }
+
+priv fn t_examine(file: Vec<u8>, world: T_World, version: u64) -> T_Verdict needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write(DISK_PATH, file)?
+        let db = match (try Database.open_with(DISK_PATH, Options { create: false })) {
+            .Ok(db) => db
+            .Err(e) => return t_reported(e)
+        }
+        defer { let _ = try Database.close(move db) }
+        match (try db.verify()) {
+            .Err(e) => {
+                // Reading on regardless gives an error or the truth.
+                let read = try t_read_all(db)
+                assert read.is_ok() || t_reported(read.err() ?? Error.Locked) is .Reported { .. }
+                t_reported(e)
+            }
+            .Ok(r) => {
+                if r.version < version { return .Older }
+                t_assert_world(db, world)?
+                .Same
+            }
+        }
+    }
+}
+
+priv fn t_reported(e: Error) -> T_Verdict {
+    match e {
+        .Corrupt { page, .. } => .Reported { page }
+        .NotADatabase | .UnsupportedFormat { .. } => .Reported { page: 0 }
+        _ => { assert false; .Same }
+    }
+}
+
+priv fn t_read_all(db: Database) -> u64 needs { std.sys.Fs } fails { Error } {
+    db.read { mut tx =>
+        let n: u64 = 0
+        for name in tx.table_names()? {
+            let t = tx.open_table(name)?
+            let r = tx.iter(t)?
+            while r.next()? is .Some(e) { n += e.key.len() + e.value.len() }
+        }
+        n
+    }?
+}
+
+test "a flipped bit anywhere is reported, or is in a place that means nothing" {
+    provide { std.sys.MemFs } {
+        let (file, world) = t_sample(30)?
+        let version = meta_recover(file)?.meta.txn
+        let newest = meta_recover(file)?.slot
+        assert t_examine(file, world, version)? == .Same
+        let reported: u64 = 0
+        let at: u64 = 0
+        while at < file.len() {
+            let bad = file.clone()
+            bad[at] = bad[at] ^ (1u8 << (at % 8).to_u8())
+            let page = at / 4096
+            match t_examine(bad, world, version)? {
+                .Reported { page: p } => {
+                    // Damage to a long value is reported with the page it starts on.
+                    let long = p >= FIRST_PAGE && p < page && file[p * 4096 + AT_KIND] == KIND_OVERFLOW
+                    assert p == page || long || p == 0 && page < 2
+                    reported += 1
+                }
+                .Older => assert page == newest
+                .Same => ()
+            }
+            at += 251
+        }
+        assert reported > file.len() / 251 / 4
+    }
+}
+
+test "a write the disk lost is noticed, although the page it left is a good one" {
+    provide { std.sys.MemFs } {
+        // The same history, one commit apart.
+        let (before, _) = t_sample(30)?
+        let (after, world) = t_sample(31)?
+        let version = meta_recover(after)?.meta.txn
+        let lost: u64 = 0
+        for page in FIRST_PAGE..std.num.min(before.len(), after.len()) / 4096 {
+            let old = before.view_of()[page * 4096..(page + 1) * 4096]
+            let new = after.view_of()[page * 4096..(page + 1) * 4096]
+            // Only places that held a whole node before and hold another now.
+            if old.eq(new) || page_sum(old, page) != page_checksum(old) { continue }
+            let file = after.clone()
+            let _ = std.slice.copy_bytes(mut file.slice_mut(page * 4096, (page + 1) * 4096), old)
+            assert t_examine(file, world, version)? == .Reported { page }
+            lost += 1
+        }
+        assert lost > 0
+    }
+}
+
+test "a file cut short is reported" {
+    provide { std.sys.MemFs } {
+        let (file, world) = t_sample(30)?
+        let version = meta_recover(file)?.meta.txn
+        for len in [1u64, 100, 4095, 4096, 5000, 8191, 8192, 8193, file.len() / 2, file.len() - 4096, file.len() - 1] {
+            assert t_examine(file.view_of()[..len].to_vec(), world, version)? is .Reported { .. }
+        }
+    }
+}
+
+/// Two tables in one file, and the page the root of the second is on.
+priv fn t_two_tables() -> u64 needs { std.sys.Fs } fails { Error } {
+    let db = Database.open(DISK_PATH)?
+    defer { let _ = try Database.close(move db) }
+    t_fill(db, "good", 0, 2000)?
+    t_fill(db, "bad", 0, 2000)?
+    db.read { mut tx =>
+        let t = tx.open_table("bad")?
+        ref_number(read_tree(tx, t)?.root)
+    }?
+}
+
+test "damage in one table does not keep the others from being read" {
+    provide { std.sys.MemFs } {
+        let page = t_two_tables()?
+        let file = std.sys.Fs.read(DISK_PATH)?
+        file[page * 4096 + 2000] = file[page * 4096 + 2000] ^ 1
+        std.sys.Fs.write(DISK_PATH, file)?
+        let db = Database.open(DISK_PATH)?
+        defer { let _ = try Database.close(move db) }
+        db.read { mut tx =>
+            let good = tx.open_table("good")?
+            assert tx.get(good, b"key-1000123")? == .Some(b"value of 123"[..])
+            let bad = tx.open_table("bad")?
+            assert (try tx.contains(bad, b"key-1000123")) == .Err(Error.Corrupt { page, damage: .Checksum })
+        }?
+        assert (try db.verify()).err() == .Some(Error.Corrupt { page, damage: .Checksum })
+    }
+}
+
+test "only an unfinished creation is ever created again" {
+    provide { std.sys.MemFs } {
+        let first = blank_image(4096).view_of()[..4096].to_vec()
+        for (bytes, ours) in [(first, true), (Vec.filled(8192, 0), true), (b"B", false), (b"BLOODYKV", false), (Vec.filled(700, 0), false)] {
+            std.sys.Fs.write(DISK_PATH, bytes)?
+            assert t_refused(try Database.open_with(DISK_PATH, Options { create: false })).is_some()
+            assert std.sys.Fs.read(DISK_PATH)? == bytes
+            assert t_refused(try Database.open(DISK_PATH)).is_none() == ours
+            if !ours { assert std.sys.Fs.read(DISK_PATH)? == bytes }
+        }
+    }
+}
