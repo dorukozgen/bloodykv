@@ -44,8 +44,9 @@ without copying. This is the main reason there are no foreign calls.
 used inside a callback. A transaction can thus not lend out a mapping that several
 transactions share, which is the other half of the reason why each has its own.
 
-**A `linear struct` cannot be shared between threads**, but a plain struct with linear
-fields can, and must still be consumed. `Database` is such a plain struct.
+**A linear value can be lent to threads, but not moved into them.** `par_map` and `fork` may
+borrow a `Database` or a `ReadTx` from around them, if the value outlives them. A thread that
+needs a handle of its own gets it from `db.share()`.
 
 **A deferred close and a live range do not mix.** In
 
@@ -95,6 +96,7 @@ may ignore locks, and differ in what a flush promises.
 
 ## Changing the version
 
-The version is pinned in `workspace.blood`, and `package.lock` pins the `verify` package to the
-same release. To move, run `blood toolchain use X.Y.Z`, `blood pkg update` and the whole test
-suite, and read the release's upgrade notes for changes to the calls in the first table.
+The version is pinned in `workspace.blood`, and once more in `benchmarks/kv/package.blood`, which
+is not part of the workspace. `package.lock` pins the `verify` package to the same release. To
+move, run `blood toolchain use X.Y.Z`, `blood pkg update` and the whole test suite, and read the
+release's upgrade notes for changes to the calls in the first table.

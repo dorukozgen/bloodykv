@@ -1,0 +1,333 @@
+/// Runs the workloads that benchmarks/README.md describes on `kv`, the key-value store that comes with Blood,
+/// with the same keys, values, batch sizes and durability as the BloodyKV program, and prints the same JSON lines.
+namespace kv_bench
+
+// There are no tables, so the first byte of a key says which one it belongs to.
+priv const SEQUENTIAL: u8 = 115
+priv const RANDOM: u8 = 114
+priv const WRITERS: u64 = 8
+
+/// The finalizer of splitmix64, which the programs for the other engines use as well.
+@overflow(wrap)
+fn mix(i: u64) -> u64 {
+    let z = i + 0x9e37_79b9_7f4a_7c15
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+/// Key number `i`, behind the byte of its table: 16 bytes that look random and never repeat.
+fn key_of(i: u64, mut k: [u8]) {
+    std.bytes.store_u64_be_slice(mut k, 1, mix(i))
+    std.bytes.store_u64_be_slice(mut k, 9, i)
+}
+
+/// Key number `i` of the sequential workload.
+fn seq_key(i: u64, mut k: [u8]) {
+    std.bytes.store_u64_be_slice(mut k, 1, 0)
+    std.bytes.store_u64_be_slice(mut k, 9, i)
+}
+
+/// Value number `i`. It begins with the last byte of `mix(i)`.
+fn value_of(i: u64, mut v: [u8; 100]) {
+    for w in 0u64..12 { std.bytes.store_u64_le_slice(mut v, w * 8, mix(i + w)) }
+}
+
+fn note(name: str, ops: u64, ns: u64, mut latencies: Vec<u64>, extra: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "{\"engine\":\"kv\",\"workload\":\"$name\",\"ops\":$ops,\"ns\":$ns"
+    if latencies.len() > 0 {
+        latencies.sort()
+        let n = latencies.len()
+        line.push(",\"p50_ns\":${latencies[n / 2]},\"p95_ns\":${latencies[n * 95 / 100]},\"p99_ns\":${latencies[n * 99 / 100]}")
+    }
+    line.push(extra)
+    line.push("}\n")
+    std.sys.Stdio.write_out(line)?
+}
+
+/// Whether the answers were right, as benchmarks/table.py wants to know it.
+fn check(right: bool) -> str { ",\"check\":${if right { 1u64 } else { 0 }}" }
+
+/// A counter from a file of `name: value` lines under /proc, or 0 where there is none.
+fn proc_field(path: str, name: str) -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    for line in text.lines() {
+        if line.starts_with(name) {
+            let n: u64 = 0
+            for b in std.bytes.of_str(line) { if b >= 48 && b <= 57 { n = n * 10 + (b - 48).to_u64() } }
+            return n
+        }
+    }
+    0
+}
+
+fn written() -> u64 needs { std.sys.Fs } { proc_field("/proc/self/io", "wchar") }
+
+fn size_of(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: u64 = 0
+    for file in std.sys.Fs.list(dir)? { all += std.sys.Fs.stat(std.path.join(dir, file.name))?.len }
+    all
+}
+
+/// Files are mapped rather than read through the cache, whose lookups get slower the more it holds. Commits wait for
+/// `fdatasync` rather than `fsync`: on Linux, both survive a power loss.
+fn open(dir: str) -> kv.KvDb needs { std.sys.Fs } fails { kv.Error } {
+    kv.KvDb.open_mapped(dir, kv.Config { durability: .Ordered })?
+}
+
+/// Commits a batch that is far larger than what may stay in memory. No thread in the background puts it into a file:
+/// the next commit would have to, however small it is. `flush` does it here, where it belongs. That also makes it
+/// durable, so the log does not have to be.
+fn store(mut db: kv.KvDb, batch: kv.WriteBatch) needs { std.sys.Fs } fails { kv.Error } {
+    db.write_batch_with(batch, .Async)?
+    db.flush()?
+}
+
+fn load(mut db: kv.KvDb, table: u8, n: u64) needs { std.sys.Fs } fails { kv.Error } {
+    let batch = kv.WriteBatch.new()
+    let k: [u8; 17] = [table; 17]
+    let v: [u8; 100] = [0; 100]
+    for i in 0..n {
+        if table == RANDOM { key_of(i, mut k) } else { seq_key(i, mut k) }
+        value_of(i, mut v)
+        batch.put(k, v)
+    }
+    store(mut db, batch)?
+}
+
+/// Random lookups. The sum is `expected_reads` if they all found the right value. Nobody else can use the database in
+/// the meantime, so they all see the same state of it, as in a read transaction.
+fn point_reads(mut db: kv.KvDb, n: u64, reads: u64, seed: u64) -> u64 needs { std.sys.Fs } fails { kv.Error } {
+    let k: [u8; 17] = [RANDOM; 17]
+    let value = std.bytes.Bytes.new()
+    let sum: u64 = 0
+    for i in 0..reads {
+        key_of(mix(seed + i) % n, mut k)
+        if db.get_into(k, mut value)? { sum += value.byte(0).to_u64() | 1 }
+    }
+    sum
+}
+
+/// The same for several threads at once. `get_into` wants the database for itself, but scans share it, and between a key
+/// and the same key with a zero behind it there is room for no other. While everything is in files, such a scan takes
+/// about as long as `get_into`.
+fn shared_reads(db: kv.KvDb, n: u64, reads: u64, seed: u64) -> u64 needs { std.sys.Fs } {
+    let k: [u8; 18] = [RANDOM; 18]
+    k[17] = 0
+    let sum: u64 = 0
+    let r = try {
+        for i in 0..reads {
+            key_of(mix(seed + i) % n, mut k)
+            let _ = db.scan_each(.Some(k[0..17]), .Some(k), { _, value => sum += value[0].to_u64() | 1 })?
+        }
+    }
+    if r.is_err() { 0 } else { sum }
+}
+
+fn expected_reads(n: u64, reads: u64, seed: u64) -> u64 {
+    let sum: u64 = 0
+    for i in 0..reads { sum += (mix(mix(seed + i) % n) & 255) | 1 }
+    sum
+}
+
+/// Ten entries each from random keys on. Answers the sum of what their values begin with.
+fn ranges(db: kv.KvDb, n: u64, scans: u64) -> u64 needs { std.sys.Fs } fails { kv.Error } {
+    let k: [u8; 17] = [RANDOM; 17]
+    let sum: u64 = 0
+    for i in 0..scans {
+        key_of(mix(i) % n, mut k)
+        let left: u64 = 10
+        let _ = db.scan_each_while(.Some(k), .Some([RANDOM + 1]), { _, value =>
+            sum += value[0].to_u64()
+            left -= 1
+            left > 0
+        })?
+    }
+    sum
+}
+
+fn expected_ranges(n: u64, scans: u64) -> u64 {
+    let order: Vec<u64> = [mix(i) for i in 0..n]
+    order.sort()
+    let sum: u64 = 0
+    for i in 0..scans {
+        let from = mix(mix(i) % n)
+        let at = std.slice.partition_point(order, { key => key < from })
+        for j in at..std.num.min(at + 10, n) { sum += order[j] & 255 }
+    }
+    sum
+}
+
+/// Commit number `c` of its kind: sets `size` random entries.
+fn update(mut db: kv.KvDb, n: u64, c: u64, size: u64) needs { std.sys.Fs } fails { kv.Error } {
+    let batch = kv.WriteBatch.new()
+    let k: [u8; 17] = [RANDOM; 17]
+    let v: [u8; 100] = [0; 100]
+    for j in 0..size {
+        let i = mix(c * size + j)
+        key_of(i % n, mut k)
+        value_of(i, mut v)
+        batch.put(k, v)
+    }
+    db.write_batch(batch)?
+}
+
+/// Makes `count` commits of one update each. Answers whether all went well.
+fn updates(db: std.sync.Mutex<kv.KvDb>, n: u64, first: u64, count: u64) -> bool needs { std.sys.Fs } {
+    (try { for c in first..first + count { db.with { mut own => try update(mut own, n, c, 1) }? } }).is_ok()
+}
+
+/// Updates from several threads. Only one at a time can have the database, so there is a lock around it, as the other
+/// engines with one writer at a time have inside.
+fn shared_updates(mut db: kv.KvDb, n: u64, each: u64) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let lock = std.sync.Mutex.new(move db)
+    let all: Vec<u64> = [i for i in 1..WRITERS + 1]
+    let done = std.tasks.par_map(all, { i => updates(lock, n, i << 32, each) })
+    db = std.sync.Mutex.into_inner(move lock)
+    done.view_of().all { went_well => went_well }
+}
+
+fn remove_half(mut db: kv.KvDb, n: u64) needs { std.sys.Fs } fails { kv.Error } {
+    let batch = kv.WriteBatch.new()
+    let k: [u8; 17] = [RANDOM; 17]
+    for i in 0..n / 2 { key_of(i * 2, mut k); batch.delete(k) }
+    store(mut db, batch)?
+}
+
+fn is_value(value: std.bytes.Bytes, i: u64) -> bool {
+    let v: [u8; 100] = [0; 100]
+    value_of(i, mut v)
+    std.bytes.eq(value, v)
+}
+
+/// Whether the database has everything that the workloads wrote and did not remove, and nothing else.
+fn all_there(mut db: kv.KvDb, n: u64, commits: u64) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    // The number of the value that each random key had last.
+    let last: Vec<u64> = [i for i in 0..n]
+    for c in 0..commits { last[mix(c) % n] = mix(c) }
+    for c in 0..commits / 2 * 100 { last[mix(c) % n] = mix(c) }
+    // Nobody knows which of the threads came last, so there may be several.
+    let shared: Map<u64, Vec<u64>> = Map.new()
+    for t in 1..WRITERS + 1 {
+        for c in 0..commits / 2 { let i = mix((t << 32) + c); shared.push_entry(i % n, i) }
+    }
+    let k: [u8; 17] = [SEQUENTIAL; 17]
+    let value = std.bytes.Bytes.new()
+    for i in 0..n {
+        seq_key(i, mut k)
+        if !db.get_into(k, mut value)? || !is_value(value, i) { return false }
+    }
+    k[0] = RANDOM
+    for i in 0..n {
+        key_of(i, mut k)
+        let found = db.get_into(k, mut value)?
+        if i % 2 == 0 && i / 2 < n / 2 {
+            if found { return false }
+        } else if !found {
+            return false
+        } else if shared.get_view(i) is .Some(some) {
+            if !some.view_of().any({ i => is_value(value, i) }) { return false }
+        } else if !is_value(value, last[i]) {
+            return false
+        }
+    }
+    db.count()? == n + n - n / 2
+}
+
+/// Every workload but the last.
+fn run(dir: str, n: u64, commits: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { kv.Error, std.sys.IoError } {
+    let none: Vec<u64> = []
+    let db = open(dir)?
+    defer kv.KvDb.close(move db)?
+
+    let t0 = std.perf.now_ns()
+    load(mut db, SEQUENTIAL, n)?
+    note("insert sequential, one transaction", n, std.perf.now_ns() - t0, mut none, "")?
+
+    let w0 = written()
+    let t0 = std.perf.now_ns()
+    load(mut db, RANDOM, n)?
+    let ns = std.perf.now_ns() - t0
+    note("insert random, one transaction", n, ns, mut none, ",\"bytes_written\":${written() - w0}")?
+
+    let t0 = std.perf.now_ns()
+    let sum = point_reads(mut db, n, n, 7)?
+    let ns = std.perf.now_ns() - t0
+    note("read random, 1 thread", n, ns, mut none, check(sum == expected_reads(n, n, 7)))?
+
+    for threads in [2u64, 4, 8] {
+        let t0 = std.perf.now_ns()
+        let each: Vec<u64> = [i for i in 0..threads]
+        let sums = std.tasks.par_map(each, { i => shared_reads(db, n, n, 1000 * (i + 1)) })
+        let ns = std.perf.now_ns() - t0
+        let right = true
+        for i in 0..threads { right = right && sums[i] == expected_reads(n, n, 1000 * (i + 1)) }
+        note("read random, $threads threads", n * threads, ns, mut none, check(right))?
+    }
+
+    let t0 = std.perf.now_ns()
+    let count: u64 = 0
+    let sum: u64 = 0
+    let _ = db.scan_each(.Some([RANDOM]), .Some([RANDOM + 1]), { k, value => count += 1; sum += value[0].to_u64() + k[1].to_u64() })?
+    let ns = std.perf.now_ns() - t0
+    let expected: u64 = 0
+    for i in 0..n { expected += (mix(i) & 255) + (mix(i) >> 56) }
+    note("scan everything in order", count, ns, mut none, check(count == n && sum == expected))?
+
+    let scans = n / 20
+    let t0 = std.perf.now_ns()
+    let sum = ranges(db, n, scans)?
+    let ns = std.perf.now_ns() - t0
+    note("range of 10 from a random key", scans, ns, mut none, check(sum == expected_ranges(n, scans)))?
+
+    for (size, rounds) in [(1u64, commits), (100, commits / 2)] {
+        let lat: Vec<u64> = Vec.with_capacity(rounds)
+        let w0 = written()
+        let t0 = std.perf.now_ns()
+        for c in 0..rounds {
+            let s = std.perf.now_ns()
+            update(mut db, n, c, size)?
+            lat.push(std.perf.now_ns() - s)
+        }
+        let ns = std.perf.now_ns() - t0
+        note("update $size per durable commit", rounds * size, ns, mut lat, ",\"bytes_written\":${written() - w0}")?
+    }
+
+    let t0 = std.perf.now_ns()
+    let ok = shared_updates(mut db, n, commits / 2)
+    note("update 1 per durable commit, $WRITERS threads", WRITERS * (commits / 2), std.perf.now_ns() - t0, mut none, check(ok))?
+
+    let t0 = std.perf.now_ns()
+    remove_half(mut db, n)?
+    note("remove half, one transaction", n / 2, std.perf.now_ns() - t0, mut none, "")?
+}
+
+/// Opens the database again, and looks whether everything is there.
+fn reopen(dir: str, n: u64, commits: u64) needs { std.sys.Fs, std.sys.Stdio } fails { kv.Error, std.sys.IoError } {
+    let size = size_of(dir)?
+    let t0 = std.perf.now_ns()
+    let db = open(dir)?
+    let ns = std.perf.now_ns() - t0
+    defer kv.KvDb.close(move db)?
+    let rss = proc_field("/proc/self/status", "VmHWM")
+    let extra = ",\"file_bytes\":$size,\"peak_rss_kib\":$rss,\"bytes_in_all\":${written()}"
+    let none: Vec<u64> = []
+    note("reopen", 1, ns, mut none, "$extra${check(all_there(mut db, n, commits)?)}")?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() < 1 {
+        std.sys.Stdio.eprintln("usage: kv_bench DIR [ENTRIES] [COMMITS]")
+        return 2
+    }
+    let dir = std.path.join(args[0], "kv")
+    let n = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 1_000_000 } else { 1_000_000 }
+    let commits = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 1000 } else { 1000 }
+    provide { std.tasks.PoolTasks } {
+        try { run(dir, n, commits)?; reopen(dir, n, commits)?; 0 } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bench: cannot write results or see the files"); 1 }
+            e => { std.sys.Stdio.eprintln("bench: $e"); 1 }
+        }
+    }
+}

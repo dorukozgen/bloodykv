@@ -1,0 +1,18 @@
+/// `kv_bench`: the side of `kv`, the key-value store that comes with Blood, in the benchmark suite. See
+/// benchmarks/README.md.
+///
+/// Not a member of the workspace, so that only those who run the benchmarks fetch `kv`. It therefore has a lock
+/// file of its own, and pins the compiler by itself: to the version in workspace.blood.
+Package {
+    name: "kv_bench"
+    src: "."
+    entry: "kv_bench.main"
+    toolchain: "0.0.30"
+    deps: [
+        Dep {
+            name: "kv"
+            source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "9048f212779074feccbf187cfeb5b122bcbdbdb1", path: "pkg/kv" }
+            caps: [.Fs]
+        }
+    ]
+}

@@ -14,7 +14,7 @@ commits=${2:-500}
 rounds=${3:-3}
 shift $(($# < 3 ? $# : 3))
 engines=("$@")
-[ ${#engines[@]} -gt 0 ] || engines=(bloodykv lmdb redb sqlite surrealkv)
+[ ${#engines[@]} -gt 0 ] || engines=(bloodykv lmdb redb sqlite surrealkv kv)
 
 out=${BENCH_DIR:-$root/bench-out}
 mkdir -p "$out"
@@ -22,6 +22,10 @@ work=$(mktemp -d "$out/run.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
 (cd "$root" && blood build bloodykv_bench.main -o "$work/bloodykv_bench" >&2)
+# Not a part of the workspace, and fetched only if it is asked for.
+if [[ " ${engines[*]} " == *" kv "* ]]; then
+  (cd "$root/benchmarks/kv" && blood build kv_bench.main -o "$work/kv_bench" >&2)
+fi
 cargo build --release --quiet --manifest-path "$root/benchmarks/rivals/Cargo.toml" \
   --target-dir "$out/target" >&2
 
@@ -37,8 +41,8 @@ for ((round = 1; round <= rounds; round++)); do
     sync -f "$out"
     sleep 3
     echo "round $round: $engine" >&2
-    if [ "$engine" = bloodykv ]; then
-      "$work/bloodykv_bench" "$dir" "$entries" "$commits" >>"$work/$engine.jsonl"
+    if [ "$engine" = bloodykv ] || [ "$engine" = kv ]; then
+      "$work/${engine}_bench" "$dir" "$entries" "$commits" >>"$work/$engine.jsonl"
     else
       "$out/target/release/rivals" "$engine" "$dir" "$entries" "$commits" >>"$work/$engine.jsonl"
     fi
