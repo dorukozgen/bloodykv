@@ -36,7 +36,7 @@ It is a library for programs that need a fast and safe place for their data, wit
 
 ## Performance
 
-Measured on a laptop (**Intel Core Ultra 5 125U, 30 GiB of memory, NVMe SSD, Linux 7.0.0**) with a million entries of 16 + 100 bytes that fit in memory. All engines do the same work on the same data. Each figure is the fastest of five rounds, and <img width="11" align="absmiddle" src="img/mark.svg" alt="the drop"> marks the best of each column.
+Measured on a laptop (**Intel Core Ultra 5 125U, 30 GiB of memory, NVMe SSD, Linux 7.0.0**) with a million entries of 16 + 100 bytes that fit in memory. All engines do the same work on the same data, among them [kv](https://github.com/anomalyco/blood/tree/dev/pkg/kv), the key-value store that comes with Blood. Each figure is the fastest of four rounds, and <img width="11" align="absmiddle" src="img/mark.svg" alt="the drop"> marks the best of each column.
 
 ### Reads
 
@@ -44,11 +44,12 @@ Operations per second. A full scan counts the entries it passes.
 
 | Engine | Point&nbsp;read, 1&nbsp;thread | Point&nbsp;read, 8&nbsp;threads | Range&nbsp;of&nbsp;10 | Full&nbsp;scan |
 | :--- | ---: | ---: | ---: | ---: |
-| **BloodyKV** | <img width="11" align="absmiddle" src="img/mark.svg" alt="best">&nbsp;**2,370,000** | <img width="11" align="absmiddle" src="img/mark.svg" alt="best">&nbsp;**17,900,000** | 1,030,000 | 33,100,000 |
-| LMDB | 1,500,000 | 10,600,000 | <img width="11" align="absmiddle" src="img/mark.svg" alt="best">&nbsp;**1,090,000** | <img width="11" align="absmiddle" src="img/mark.svg" alt="best">&nbsp;**43,600,000** |
-| redb | 1,110,000 | 5,820,000 | 639,000 | 16,700,000 |
-| SQLite | 933,000 | 5,560,000 | 470,000 | 10,500,000 |
-| SurrealKV | 586,000 | 1,710,000 | 291,000 | 6,220,000 |
+| **BloodyKV** | 2,360,000 | 17,200,000 | 1,020,000 | 32,200,000 |
+| LMDB | 1,500,000 | 11,000,000 | <img width="11" align="absmiddle" src="img/mark.svg" alt="best">&nbsp;**1,070,000** | 42,100,000 |
+| redb | 1,080,000 | 5,320,000 | 611,000 | 16,600,000 |
+| SQLite | 897,000 | 5,840,000 | 435,000 | 10,100,000 |
+| SurrealKV | 539,000 | 1,590,000 | 264,000 | 5,560,000 |
+| kv (Blood) | <img width="11" align="absmiddle" src="img/mark.svg" alt="best">&nbsp;**2,700,000** | <img width="11" align="absmiddle" src="img/mark.svg" alt="best">&nbsp;**20,000,000** | 707,000 | <img width="11" align="absmiddle" src="img/mark.svg" alt="best">&nbsp;**109,000,000** |
 
 ### Writes
 
@@ -56,19 +57,22 @@ Entries per second for a load in random order, in one transaction. For the rest,
 
 | Engine | Load | Commits, 1&nbsp;thread | Commits, 8&nbsp;threads |
 | :--- | ---: | ---: | ---: |
-| **BloodyKV** | <img width="11" align="absmiddle" src="img/mark.svg" alt="best">&nbsp;**1,600,000** | <img width="11" align="absmiddle" src="img/mark.svg" alt="best">&nbsp;**4,730**&nbsp;\* | 3,880&nbsp;\* |
-| LMDB | 1,020,000 | 2,560 | 2,260 |
-| redb | 542,000 | 4,230 | 3,810 |
-| SQLite | 386,000 | 3,810 | 2,500 |
-| SurrealKV | 266,000 | 3,820 | <img width="11" align="absmiddle" src="img/mark.svg" alt="best">&nbsp;**21,500** |
+| **BloodyKV** | <img width="11" align="absmiddle" src="img/mark.svg" alt="best">&nbsp;**1,630,000** | <img width="11" align="absmiddle" src="img/mark.svg" alt="best">&nbsp;**4,000**&nbsp;\* | 4,040&nbsp;\* |
+| LMDB | 983,000 | 2,490 | 2,230 |
+| redb | 515,000 | 3,630 | 3,530 |
+| SQLite | 375,000 | 3,650 | 2,470 |
+| SurrealKV | 237,000 | 3,510 | <img width="11" align="absmiddle" src="img/mark.svg" alt="best">&nbsp;**20,000** |
+| kv (Blood) | 1,320,000 | 2,640 | 2,660 |
 
-\* With `Durability.SingleFlush`, which flushes once for a commit like redb, SQLite and SurrealKV. The default flushes twice like LMDB, and makes 2,450 commits with one thread and 2,220 with eight.
+\* With `Durability.SingleFlush`, which flushes once for a commit like redb, SQLite, SurrealKV and kv. The default flushes twice like LMDB, and makes 2,210 commits with one thread and 2,190 with eight.
 
-- **Point reads**: **17.9 million** per second on eight threads, **1.7× as fast** as LMDB, **3.1×** as redb, **3.2×** as SQLite and **10.5×** as SurrealKV.
-- **Loads** in random order: **1.6 million** entries per second, **1.6× as fast** as LMDB, **2.9×** as redb, **4.1×** as SQLite and **6.0×** as SurrealKV.
-- **Ranges and scans**: LMDB is ahead, by a third for full scans and by a twentieth for short ranges.
-- **Commits from one thread**: the disk decides. All engines that flush once are within a quarter of each other.
-- **Commits from eight threads**: SurrealKV is **5.5× as fast** as BloodyKV. It takes them from all threads at once and flushes for several together, where the others have one writer at a time. Sharing a flush is on the [roadmap](ROADMAP.md#phase-6-performance).
+- **Point reads**: kv is ahead, **1.1× as fast** as BloodyKV with one thread and **1.2×** with eight. BloodyKV makes **17.2 million** per second on eight threads, **1.6× as fast** as LMDB, **2.9×** as SQLite, **3.2×** as redb and **10.8×** as SurrealKV.
+- **Ranges and scans**: kv is ahead for full scans, **3.4× as fast** as BloodyKV and **2.6×** as LMDB. For short ranges LMDB is, by a twentieth, and BloodyKV is **1.4× as fast** as kv.
+- **Reads after writes**: kv is a merge tree, and read here right after the loads, when it has nothing in memory. With 25,500 updates there, its full scans take nine times as long, and its lookups on eight threads almost ten times. BloodyKV's get about a tenth slower.
+- **Loads** in random order: **1.6 million** entries per second, **1.2× as fast** as kv, **1.7×** as LMDB, **3.2×** as redb, **4.3×** as SQLite and **6.9×** as SurrealKV.
+- **Commits from one thread**: the disk decides. Most engines that flush once are within 15% of each other, and the same engine can differ by more from one run to the next. kv falls behind, because its log grows with every commit, which costs nearly as much as a second flush.
+- **Commits from eight threads**: SurrealKV is **5.0× as fast** as BloodyKV. It takes them from all threads at once and flushes for several together, where the others have one writer at a time. Sharing a flush is on the [roadmap](ROADMAP.md#phase-6-performance).
+- **Large commits and removals**, which are not in these tables: kv is ahead. With a hundred updates to a commit it is **3.2× as fast** as the next engine and **3.7×** as BloodyKV, and it removes half of a table in less than half of BloodyKV's time.
 
 The [benchmark documentation](benchmarks/README.md) has all results, says how they were measured, and what they leave out, such as databases larger than memory. `benchmarks/run.sh` repeats them.
 
@@ -238,7 +242,7 @@ bloodykv/
 ├── bindings/c/      the C interface
 ├── tools/cli/       the command-line tool
 ├── examples/        programs to start from
-├── benchmarks/      the same work on five engines
+├── benchmarks/      the same work on six engines
 ├── tests/           crashes, failing disks, threads, damaged files and more
 └── docs/            everything below
 ```
