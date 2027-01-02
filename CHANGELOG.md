@@ -5,6 +5,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+### Changed
+
+- The repository moved to [bloodydb/bloodykv](https://github.com/bloodydb/bloodykv). The former address leads there,
+  for browsers as well as for packages that depend on `github:dorukozgen/bloodykv`.
+
 ## 0.1.0 - 2027-01-02
 
 ### Added

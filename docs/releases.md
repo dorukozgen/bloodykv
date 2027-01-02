@@ -47,7 +47,7 @@ C, and what `bloodykv --version` prints. Between releases, `main` has the number
 A release is the tag `vX.Y.Z`, which is all that Blood needs:
 
 ```sh
-blood pkg add github:dorukozgen/bloodykv@vX.Y.Z --caps Fs
+blood pkg add github:bloodydb/bloodykv@vX.Y.Z --caps Fs
 ```
 
 Its page has archives with the command-line tool and the [C library](c.md), for those who do not use Blood:
@@ -60,15 +60,19 @@ Its page has archives with the command-line tool and the [C library](c.md), for 
 
 `blood build` makes programs for processors with AVX2 unless told otherwise. Those in the archives do without, so
 what you build yourself may be faster. Apple has not checked the programs for macOS, which therefore does not run
-them if a browser has downloaded them. `gh release download vX.Y.Z --repo dorukozgen/bloodykv` gets them as well.
+them if a browser has downloaded them. `gh release download vX.Y.Z --repo bloodydb/bloodykv` gets them as well.
 
 `SHA256SUMS` shows whether a download is complete. That an archive was built by the workflow of this repository,
 and from which commit, can be checked with the [GitHub CLI](https://cli.github.com):
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-gh attestation verify bloodykv-X.Y.Z-linux-x64.tar.gz --repo dorukozgen/bloodykv
+gh attestation verify bloodykv-X.Y.Z-linux-x64.tar.gz --repo bloodydb/bloodykv
 ```
+
+0.1.0 is from before the repository moved here, and GitHub still has its signature under the former owner. To check
+it, replace `--repo bloodydb/bloodykv` with
+`--owner dorukozgen --signer-workflow dorukozgen/bloodykv/.github/workflows/release.yml`.
 
 ## Making a release
 

@@ -13,6 +13,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+REPOSITORY = "bloodydb/bloodykv"
 VERSION = r"\d+\.\d+\.\d+"
 # The files with the version, and the line it is in.
 PLACES = {
@@ -156,13 +157,13 @@ def notes() -> None:
         sys.exit(f"CHANGELOG.md says nothing about {version}")
     # On the page, a line would end wherever it does in the file.
     text = re.sub(r"(?<=\S)\n *(?!\s|[-#|>]|```)", " ", text)
-    about = f"https://github.com/dorukozgen/bloodykv/blob/v{version}/docs/releases.md"
+    about = f"https://github.com/{REPOSITORY}/blob/v{version}/docs/releases.md"
     print(f"""{text}
 
 ### Installation
 
 ```sh
-blood pkg add github:dorukozgen/bloodykv@v{version} --caps Fs
+blood pkg add github:{REPOSITORY}@v{version} --caps Fs
 ```
 
 The archives have the command-line tool and the C library. [Releases]({about}) says what they run on, how to check \
