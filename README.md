@@ -1,7 +1,7 @@
 <br>
 
 <p align="center">
-    <a href="https://github.com/dorukozgen/bloodykv">
+    <a href="https://github.com/bloodydb/bloodykv">
         <picture>
             <source media="(prefers-color-scheme: dark)" srcset="img/bloodykv-dark.svg">
             <img width="420" src="img/bloodykv-light.svg" alt="BloodyKV">
@@ -14,9 +14,9 @@
 <br>
 
 <p align="center">
-    <a href="https://github.com/dorukozgen/bloodykv/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/dorukozgen/bloodykv/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
+    <a href="https://github.com/bloodydb/bloodykv/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/bloodydb/bloodykv/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
     &nbsp;
-    <a href="https://github.com/dorukozgen/bloodykv/releases"><img src="https://img.shields.io/github/v/release/dorukozgen/bloodykv?include_prereleases&style=flat-square&label=release&color=dc1f3a" alt="Release"></a>
+    <a href="https://github.com/bloodydb/bloodykv/releases"><img src="https://img.shields.io/github/v/release/bloodydb/bloodykv?include_prereleases&style=flat-square&label=release&color=dc1f3a" alt="Release"></a>
     &nbsp;
     <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.30-444?style=flat-square" alt="Blood 0.0.30"></a>
     &nbsp;
@@ -93,7 +93,7 @@ The [benchmark documentation](benchmarks/README.md) has all results, says how th
 Add the package to yours:
 
 ```sh
-blood pkg add github:dorukozgen/bloodykv@v0.1.0 --caps Fs
+blood pkg add github:bloodydb/bloodykv@v0.1.0 --caps Fs
 ```
 
 ### Basic Usage
