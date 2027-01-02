@@ -19,7 +19,7 @@ PACKAGE = "bloodykv"
 # What goes where. Functions follow the type they belong to, constants and the rest come last.
 SECTIONS = [
     ("Opening a database", ["Database", "Options", "VerifyReads"]),
-    ("Reading", ["ReadTx", "Table", "Range", "Entry", "Bound"]),
+    ("Reading", ["ReadTx", "Table", "Range", "Cursor", "Entry", "Bound"]),
     ("Writing", ["WriteTx", "Savepoint", "Durability"]),
     ("Looking inside", ["Stats", "TableStats", "Report"]),
     ("Errors", ["Error", "Damage", "IoOp"]),

@@ -1,0 +1,48 @@
+/// Ordered iteration without a borrow.
+namespace bloodykv
+
+/// A place in the entries between two bounds, which [[ReadTx.cursor]] makes.
+///
+/// It goes over them as a [[Range]] does. But a range borrows its transaction, and a cursor is given
+/// it at every step. So a cursor can be kept wherever a plain value can: in a struct, next to others,
+/// or together with things that change while it is in use. Moving and looking are separate. With any
+/// other transaction, both fail `StaleTable`.
+///
+/// ```blood
+/// let orders = tx.cursor(table, .Unbounded, .Unbounded)?
+/// while orders.next(tx)? { if orders.entry(tx)? is .Some(e) { total += e.value.len() } }
+/// ```
+pub struct Cursor {
+    priv tx: u64
+    priv steps: Steps
+    /// Where the entry is that it is at.
+    priv cell: Option<(u64, u64)>
+}
+
+/// Goes to the next entry from the front. Answers whether there was one.
+@inline
+pub fn Cursor.next(mut c: Cursor, tx: ReadTx) -> bool fails { Error } {
+    if c.tx != tx.id { fail Error.StaleTable }
+    let cell = steps_next(mut c.steps, tx)?
+    if cell is .Some(at) { steps_key(mut c.steps, tx, at) }
+    c.cell = cell
+    cell.is_some()
+}
+
+/// Goes to the next entry from the back. Answers whether there was one. Steps from both ends can be
+/// mixed, and meet in the middle.
+pub fn Cursor.next_back(mut c: Cursor, tx: ReadTx) -> bool fails { Error } {
+    if c.tx != tx.id { fail Error.StaleTable }
+    let cell = steps_next_back(mut c.steps, tx)?
+    if cell is .Some(at) { steps_key(mut c.steps, tx, at) }
+    c.cell = cell
+    cell.is_some()
+}
+
+/// The entry it is at, or `.None` before the first step, and after one that has found nothing.
+@inline
+pub fn Cursor.entry(c: Cursor, tx: ReadTx) -> Option<Entry> from { c, tx } fails { Error } {
+    if c.tx != tx.id { fail Error.StaleTable }
+    let .Some(cell) = c.cell else { return .None }
+    .Some(steps_entry(c.steps, tx, cell)?)
+}

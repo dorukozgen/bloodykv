@@ -5,7 +5,7 @@ Written by `python3 tools/api.py` from the comments in the source; do not edit i
 may touch files, and `fails { Error }` that it can fail with an [`Error`](#error).
 
 - [Opening a database](#opening-a-database): [Database](#database), [Options](#options), [VerifyReads](#verifyreads)
-- [Reading](#reading): [ReadTx](#readtx), [Table](#table), [Range](#range), [Entry](#entry), [Bound](#bound)
+- [Reading](#reading): [ReadTx](#readtx), [Table](#table), [Range](#range), [Cursor](#cursor), [Entry](#entry), [Bound](#bound)
 - [Writing](#writing): [WriteTx](#writetx), [Savepoint](#savepoint), [Durability](#durability)
 - [Looking inside](#looking-inside): [Stats](#stats), [TableStats](#tablestats), [Report](#report)
 - [Errors](#errors): [Error](#error), [Damage](#damage), [IoOp](#ioop)
@@ -273,6 +273,14 @@ The entries between two bounds, in key order.
 pub fn ReadTx.range(tx: view ReadTx, table: Table, from: Bound, to: Bound) -> Range from { tx } fails { Error }
 ```
 
+#### ReadTx.cursor
+
+The same entries as [`ReadTx.range`](#readtxrange), for a cursor, which borrows nothing.
+
+```blood
+pub fn ReadTx.cursor(tx: ReadTx, table: Table, from: Bound, to: Bound) -> Cursor fails { Error }
+```
+
 #### ReadTx.iter
 
 All entries, in key order.
@@ -335,9 +343,52 @@ The next entry from the back, or `.None` when the range is used up.
 pub fn Range.next_back(mut r: Range) -> Option<Entry> from { r } fails { Error }
 ```
 
+### Cursor
+
+A place in the entries between two bounds, which [`ReadTx.cursor`](#readtxcursor) makes.
+
+It goes over them as a [`Range`](#range) does. But a range borrows its transaction, and a cursor is given
+it at every step. So a cursor can be kept wherever a plain value can: in a struct, next to others,
+or together with things that change while it is in use. Moving and looking are separate. With any
+other transaction, both fail `StaleTable`.
+
+```blood
+let orders = tx.cursor(table, .Unbounded, .Unbounded)?
+while orders.next(tx)? { if orders.entry(tx)? is .Some(e) { total += e.value.len() } }
+```
+
+```blood
+pub struct Cursor
+```
+
+#### Cursor.next
+
+Goes to the next entry from the front. Answers whether there was one.
+
+```blood
+pub fn Cursor.next(mut c: Cursor, tx: ReadTx) -> bool fails { Error }
+```
+
+#### Cursor.next_back
+
+Goes to the next entry from the back. Answers whether there was one. Steps from both ends can be
+mixed, and meet in the middle.
+
+```blood
+pub fn Cursor.next_back(mut c: Cursor, tx: ReadTx) -> bool fails { Error }
+```
+
+#### Cursor.entry
+
+The entry it is at, or `.None` before the first step, and after one that has found nothing.
+
+```blood
+pub fn Cursor.entry(c: Cursor, tx: ReadTx) -> Option<Entry> from { c, tx } fails { Error }
+```
+
 ### Entry
 
-A key and its value, valid until the range they came from moves on.
+A key and its value, valid until the range or the cursor they came from moves on.
 
 ```blood
 pub struct Entry { pub key: [u8], pub value: [u8] }

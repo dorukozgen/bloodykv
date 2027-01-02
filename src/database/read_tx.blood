@@ -90,6 +90,11 @@ pub fn ReadTx.range(tx: view ReadTx, table: Table, from: Bound, to: Bound) -> Ra
     range_new(Origin.Snapshot { pages: tx.pages }, read_tree(tx, table)?, from, to)?
 }
 
+/// The same entries as [[ReadTx.range]], for a cursor, which borrows nothing.
+pub fn ReadTx.cursor(tx: ReadTx, table: Table, from: Bound, to: Bound) -> Cursor fails { Error } {
+    Cursor { tx: tx.id, steps: steps_new(tx, read_tree(tx, table)?, from, to)?, cell: .None }
+}
+
 /// All entries, in key order.
 pub fn ReadTx.iter(tx: view ReadTx, table: Table) -> Range from { tx } fails { Error } {
     range_new(Origin.Snapshot { pages: tx.pages }, read_tree(tx, table)?, .Unbounded, .Unbounded)?

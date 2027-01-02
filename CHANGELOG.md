@@ -5,6 +5,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+### Added
+
+- `ReadTx.cursor` and `Cursor`, which go over entries as a range does, but borrow nothing: a cursor can be kept next to
+  things that change, and is given its transaction at every step.
+
 ### Changed
 
 - `ReadTx.open_table` only reads the transaction, so tables can be opened while a range or a value of it is in use.

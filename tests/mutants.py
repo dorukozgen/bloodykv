@@ -199,6 +199,24 @@ MUTANTS = {
         "let room = s.free.len() > SPARE_SEATS",
         C_TESTS,
     ),
+    "a cursor at work in another transaction": (
+        "src/database/cursor.blood",
+        "    if c.tx != tx.id { fail Error.StaleTable }\n    let .Some(cell)",
+        "    let .Some(cell)",
+        "a cursor is of no use",
+    ),
+    "a cursor that stays at the last entry": (
+        "src/database/cursor.blood",
+        "    let cell = steps_next(mut c.steps, tx)?\n    if cell is .Some(at) { steps_key(mut c.steps, tx, at) }\n    c.cell = cell\n",
+        "    let cell = steps_next(mut c.steps, tx)?\n    if cell is .Some(at) { steps_key(mut c.steps, tx, at); c.cell = cell }\n",
+        "a cursor goes wherever",
+    ),
+    "the prefix of another page kept for a key": (
+        "src/database/range.blood",
+        "    if s.key_leaf != leaf {\n",
+        "    if s.key_leaf == NO_REF {\n",
+        "a cursor goes wherever",
+    ),
     "values cut to the size of a buffer": (
         "bindings/c/entries.blood",
         "if value.len() > buffer.len() {",
