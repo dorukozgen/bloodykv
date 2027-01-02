@@ -110,6 +110,14 @@ while r.next_back()? is .Some(e) { use(e.key, e.value) }
 A write transaction cannot change while one of its ranges is in use, which the compiler checks. To
 change what a range finds, collect the keys first.
 
+A range borrows its transaction, so it cannot be kept in a struct next to other things that change. In a
+read transaction, a cursor can. It is given the transaction at every step:
+
+```blood
+let c = tx.cursor(t, .Included { key: b"a" }, .Unbounded)?
+while c.next(tx)? { if c.entry(tx)? is .Some(e) { use(e.key, e.value) } }
+```
+
 ## Savepoints
 
 ```blood

@@ -1,0 +1,105 @@
+/// Cursors, compared with ranges, and both with what a lookup finds.
+namespace bloodykv
+
+/// An end of a range: a key that is there more often than not, or none.
+priv fn t_bound(mut rng: std.rand.Rng, key: [u8]) -> Bound from { key } {
+    match rng.below(5) { 0 => .Unbounded, 1 | 2 => .Included { key }, _ => .Excluded { key } }
+}
+
+/// Steps through the same entries with a cursor and a range, from either end at random, and a few steps past the end.
+priv fn t_walk_both(tx: ReadTx, t: Table, from: Bound, to: Bound, mut rng: std.rand.Rng) -> u64 needs { std.test.Asserts } fails { Error } {
+    let range = tx.range(t, from, to)?
+    let cursor = tx.cursor(t, from, to)?
+    assert cursor.entry(tx)?.is_none()
+    let back_in = 1 + rng.below(6)
+    let (n, past) = (0u64, 0u64)
+    while past < 3 {
+        let back = rng.below(back_in) == 0
+        let want = if back { range.next_back()? } else { range.next()? }
+        let there = if back { cursor.next_back(tx)? } else { cursor.next(tx)? }
+        assert there == want.is_some()
+        // Ranges and cursors put a key together from the two parts that a leaf has of it, and a lookup does not.
+        if want is .Some(e) { assert tx.get(t, e.key)? is .Some(v) && v.eq(e.value) }
+        // Looking changes nothing, so it can be done twice.
+        for _ in 0u64..2 {
+            let got = cursor.entry(tx)?
+            assert got.is_some() == there
+            if got is .Some(a) && want is .Some(b) { assert a.key.eq(b.key) && a.value.eq(b.value) }
+        }
+        if there { n += 1 } else { past += 1 }
+    }
+    n
+}
+
+test "a cursor goes wherever a range does, from both ends" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let rng = std.rand.seeded(seed)
+        let db = Database.open("/a.bkv")?
+        defer { let _ = try Database.close(move db) }
+        for kind in [T_Keys.Short, .Prefixed, .Long, .Wild] {
+            let name = "$kind"
+            let some: Vec<Vec<u8>> = [[]]
+            db.write { mut tx =>
+                let t = tx.create_table(name)?
+                for _ in 0..rng.below(700) {
+                    let key = t_random_key(mut rng, kind)
+                    // With few entries in a leaf, one often begins with another prefix than the last one had.
+                    let value: Vec<u8> = if rng.below(8) == 0 { t_random_value(mut rng) } else { Vec.filled(rng.below(1000), 7) }
+                    let _ = tx.insert(t, key, value)?
+                    if rng.below(4) == 0 { let _ = tx.remove(t, t_random_key(mut rng, kind))? }
+                    if rng.below(20) == 0 { some.push(move key) }
+                }
+            }?
+            db.read { mut tx =>
+                let t = tx.open_table(name)?
+                assert t_walk_both(tx, t, .Unbounded, .Unbounded, mut rng)? == tx.len(t)?
+                for _ in 0u64..40 {
+                    let (a, b) = (rng.below(some.len()), rng.below(some.len()))
+                    let (from, to) = (t_bound(mut rng, some[a]), t_bound(mut rng, some[b]))
+                    let _ = t_walk_both(tx, t, from, to, mut rng)?
+                }
+            }?
+        }
+    }
+}
+
+test "cursors are kept in a list, and each of them stays where it is" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/a.bkv")?
+        defer { let _ = try Database.close(move db) }
+        t_fill(db, "t", 0, 500)?
+        db.read { mut tx =>
+            let t = tx.open_table("t")?
+            let all: Vec<Cursor> = []
+            for i in 0u64..10 { all.push(tx.cursor(t, .Included { key: "key-${1000000 + i * 50}" }, .Unbounded)?) }
+            for step in 0u64..50 {
+                for i in 0u64..10 {
+                    assert all[i].next(tx)?
+                    let n = i * 50 + step
+                    assert all[i].entry(tx)? is .Some(e) && e.key.eq("key-${1000000 + n}") && e.value.eq("value of $n")
+                }
+            }
+            assert !all[9].next(tx)? && all[9].entry(tx)?.is_none() && all[8].next(tx)?
+        }?
+    }
+}
+
+test "a cursor is of no use to another transaction" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/a.bkv")?
+        defer { let _ = try Database.close(move db) }
+        t_fill(db, "t", 0, 10)?
+        let one = db.begin_read()?
+        defer ReadTx.close(move one)
+        let other = db.begin_read()?
+        defer ReadTx.close(move other)
+        let t = one.open_table("t")?
+        let c = one.cursor(t, .Unbounded, .Unbounded)?
+        assert c.next(one)?
+        assert (try c.next(other)).err() == .Some(Error.StaleTable) && (try c.next_back(other)).err() == .Some(Error.StaleTable)
+        assert (try c.entry(other)).err() == .Some(Error.StaleTable)
+        assert (try other.cursor(t, .Unbounded, .Unbounded)).err() == .Some(Error.StaleTable)
+        // The cursor has not moved.
+        assert c.entry(one)? is .Some(e) && e.key.eq("key-1000000")
+    }
+}

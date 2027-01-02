@@ -113,7 +113,7 @@ priv fn tx_guard<R>(mut tx: WriteTx, move r: Result<R, Error>) -> R fails { Erro
 /// The table called `name`, or `TableNotFound`.
 pub fn WriteTx.open_table(mut tx: WriteTx, name: str) -> Table fails { Error } {
     check_whole(tx)?
-    if tx.names.get_view_str(name) is .Some(i) { return Table { tx: tx.id, index: i } }
+    if tx.names.get_view_str(name) is .Some(i) { return Table { tx: tx.id, index: i, tree: tree_empty() } }
     let .Some(tree) = catalog_find(tx, tx.catalog, name)? else { fail Error.TableNotFound }
     tx_add_table(mut tx, name, tree)
 }
@@ -138,7 +138,7 @@ priv fn tx_add_table(mut tx: WriteTx, name: str, tree: Tree) -> Table {
     let index = tx.tables.len()
     tx.tables.push(OpenTable { name: name.clone(), tree, saved: tree, gone: false })
     tx.names.insert(name.clone(), index)
-    Table { tx: tx.id, index }
+    Table { tx: tx.id, index, tree: tree_empty() }
 }
 
 /// Removes a table with everything in it. Handles to it stop working.

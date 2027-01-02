@@ -3,9 +3,12 @@
 /// Going forward costs one descent when the range is made and, from then on, one page access for
 /// each entry. Where the range ends is worked out once for each leaf, with a single search, and
 /// nothing is prepared for going backward until someone does.
+///
+/// A [[Range]] borrows its transaction, and a [[Cursor]] is given it at every step. Both are a
+/// [[Steps]], which has everything but the pages.
 namespace bloodykv
 
-/// A key and its value, valid until the range they came from moves on.
+/// A key and its value, valid until the range or the cursor they came from moves on.
 @derive(Copy)
 pub struct Entry { pub key: [u8], pub value: [u8] }
 
@@ -46,26 +49,28 @@ priv fn limit_of(b: Bound) -> Limit {
 /// let orders = tx.prefix(table, b"order/")?
 /// while orders.next()? is .Some(e) { total += e.value.len() }
 /// ```
-pub struct Range {
-    priv src: Origin
-    priv tree: Tree
-    priv front: Walk
-    priv upper: Limit
+pub struct Range { priv src: Origin, priv steps: Steps }
+
+/// The entries between two places that have not been returned yet.
+priv struct Steps {
+    tree: Tree
+    front: Walk
+    upper: Limit
     /// How many cells of the leaf in front come before the upper end, and whether that end is in
     /// it. Only worth anything while `looked` is set.
-    priv stop: u64
-    priv ends_here: bool
-    priv looked: bool
-    /// The way from the back, prepared by the first `next_back`.
-    priv back: Option<Walk>
-    /// The last cell each direction returned, where the other one has to stop. Before `next` has
-    /// returned anything, `start` is the cell before the range.
-    priv start: Option<(u64, u64)>
-    priv end: Option<(u64, u64)>
+    stop: u64
+    ends_here: bool
+    looked: bool
+    /// The way from the back, prepared by the first step from there.
+    back: Option<Walk>
+    /// The last cell each direction returned, where the other one has to stop. Before there was a
+    /// step from the front, `start` is the cell before the first one.
+    start: Option<(u64, u64)>
+    end: Option<(u64, u64)>
     /// The key of the last entry, and the leaf whose prefix it starts with.
-    priv key: std.bytes.Bytes
-    priv key_leaf: u64
-    priv done: bool
+    key: std.bytes.Bytes
+    key_leaf: u64
+    done: bool
 }
 
 priv fn bound_key(b: Bound) -> Option<[u8]> from { b } {
@@ -86,6 +91,10 @@ priv fn range_is_empty(from: Bound, to: Bound) -> bool {
 }
 
 priv fn range_new(src: Origin, t: Tree, from: Bound, to: Bound) -> Range from { src } fails { Error } {
+    Range { src, steps: steps_new(src, t, from, to)? }
+}
+
+priv fn steps_new<S: PageSource + ?Discard>(src: S, t: Tree, from: Bound, to: Bound) -> Steps fails { Error } {
     let front = Walk { at: [] }
     let done = t.root == NO_REF || range_is_empty(from, to)
     if !done {
@@ -95,8 +104,8 @@ priv fn range_new(src: Origin, t: Tree, from: Bound, to: Bound) -> Range from { 
             .Excluded { key } => walk_seek(mut front, src, t, key, true)?
         }
     }
-    Range {
-        src, tree: t, front, upper: limit_of(to), stop: 0, ends_here: false, looked: false, back: .None,
+    Steps {
+        tree: t, front, upper: limit_of(to), stop: 0, ends_here: false, looked: false, back: .None,
         start: .None, end: .None, key: std.bytes.Bytes.new(), key_leaf: NO_REF, done,
     }
 }
@@ -120,91 +129,112 @@ priv fn cells_below(p: [u8], upper: Limit) -> u64 {
     }
 }
 
-/// Steps over the next cell of the range and answers it.
+/// Steps over the next cell, and answers it unless it is past the upper end.
 @inline
-priv fn range_step(mut r: Range) -> Option<(u64, u64)> fails { Error } {
+priv fn steps_over<S: PageSource + ?Discard>(mut s: Steps, src: S) -> Option<(u64, u64)> fails { Error } {
     loop {
-        let depth = r.front.at.len()
-        let (leaf, i) = r.front.at[depth - 1]
-        if !r.looked {
-            let p = r.src.node(leaf)?
+        let depth = s.front.at.len()
+        let (leaf, i) = s.front.at[depth - 1]
+        if !s.looked {
+            let p = src.node(leaf)?
             let count = node_count(p)
-            let stop = cells_below(p, r.upper)
-            r.stop = stop
-            r.ends_here = stop < count
-            r.looked = true
+            let stop = cells_below(p, s.upper)
+            s.stop = stop
+            s.ends_here = stop < count
+            s.looked = true
         }
-        if i < r.stop {
-            r.front.at[depth - 1].1 = i + 1
+        if i < s.stop {
+            s.front.at[depth - 1].1 = i + 1
             return .Some((leaf, i))
         }
-        if r.ends_here || !walk_over(mut r.front, r.src)? { return .None }
-        r.looked = false
+        if s.ends_here || !walk_over(mut s.front, src)? { return .None }
+        s.looked = false
     }
+}
+
+/// The cell of the next entry from the front, or `.None` when there are no more.
+@inline
+priv fn steps_next<S: PageSource + ?Discard>(mut s: Steps, src: S) -> Option<(u64, u64)> fails { Error } {
+    if s.done { return .None }
+    let cell = steps_over(mut s, src)?
+    if cell.is_none() || cell == s.end {
+        s.done = true
+        return .None
+    }
+    s.start = cell
+    cell
+}
+
+/// Finds the back end, and the cell before the front one unless there was a step from there.
+priv fn steps_prepare_back<S: PageSource + ?Discard>(mut s: Steps, src: S) fails { Error } {
+    let back = Walk { at: [] }
+    match s.upper {
+        .None => walk_edge(mut back, src, s.tree, true)?
+        .Included { key } => walk_seek(mut back, src, s.tree, key, true)?
+        .Excluded { key } => walk_seek(mut back, src, s.tree, key, false)?
+    }
+    if s.start.is_none() {
+        let probe = Walk { at: s.front.at.clone() }
+        let before = walk_prev(mut probe, src)?
+        s.start = before
+    }
+    s.back = .Some(back)
+}
+
+/// The cell of the next entry from the back, or `.None` when there are no more.
+priv fn steps_next_back<S: PageSource + ?Discard>(mut s: Steps, src: S) -> Option<(u64, u64)> fails { Error } {
+    if s.done { return .None }
+    if s.back.is_none() { steps_prepare_back(mut s, src)? }
+    let back = s.back.take().unwrap_or(Walk { at: [] })
+    let cell = walk_prev(mut back, src)?
+    s.back = .Some(back)
+    if cell.is_none() || cell == s.start {
+        s.done = true
+        return .None
+    }
+    s.end = cell
+    cell
+}
+
+/// Puts the key in `cell` together if its node shares a prefix, which stays in the buffer for the
+/// next one. The leaf has just been walked through.
+@inline
+priv fn steps_key<S: PageSource + ?Discard>(mut s: Steps, src: S, cell: (u64, u64)) {
+    let (leaf, i) = cell
+    let p = src.again(leaf)
+    let shared = node_prefix_len(p)
+    if shared == 0 { return }
+    let key = std.mem.take(mut s.key)
+    if s.key_leaf != leaf {
+        key.clear()
+        key.push_bytes(node_prefix(p))
+    }
+    key.truncate(shared)
+    key.push_bytes(node_suffix(p, i))
+    s.key = key
+    s.key_leaf = leaf
+}
+
+/// The entry in `cell`, whose key [[steps_key]] has seen to. Without a shared prefix, it is a slice
+/// of its page.
+@inline
+priv fn steps_entry<S: PageSource + ?Discard>(s: Steps, src: S, cell: (u64, u64)) -> Entry from { s, src } fails { Error } {
+    let (leaf, i) = cell
+    let p = src.again(leaf)
+    let key = if node_prefix_len(p) > 0 { s.key.view_of() } else { node_suffix(p, i) }
+    Entry { key, value: leaf_value(src, p, i)? }
 }
 
 /// The next entry from the front, or `.None` when the range is used up.
 pub fn Range.next(mut r: Range) -> Option<Entry> from { r } fails { Error } {
-    if r.done { return .None }
-    let cell = range_step(mut r)?
-    if cell.is_none() || cell == r.end {
-        r.done = true
-        return .None
-    }
-    r.start = cell
-    range_entry(mut r, cell ?? (NO_REF, 0))?
-}
-
-/// Finds the back end, and the cell before the range unless `next` has already moved past it.
-priv fn range_prepare_back(mut r: Range) fails { Error } {
-    let back = Walk { at: [] }
-    match r.upper {
-        .None => walk_edge(mut back, r.src, r.tree, true)?
-        .Included { key } => walk_seek(mut back, r.src, r.tree, key, true)?
-        .Excluded { key } => walk_seek(mut back, r.src, r.tree, key, false)?
-    }
-    if r.start.is_none() {
-        let probe = Walk { at: r.front.at.clone() }
-        let before = walk_prev(mut probe, r.src)?
-        r.start = before
-    }
-    r.back = .Some(back)
+    let .Some(cell) = steps_next(mut r.steps, r.src)? else { return .None }
+    steps_key(mut r.steps, r.src, cell)
+    .Some(steps_entry(r.steps, r.src, cell)?)
 }
 
 /// The next entry from the back, or `.None` when the range is used up.
 pub fn Range.next_back(mut r: Range) -> Option<Entry> from { r } fails { Error } {
-    if r.done { return .None }
-    if r.back.is_none() { range_prepare_back(mut r)? }
-    let back = r.back.take().unwrap_or(Walk { at: [] })
-    let cell = walk_prev(mut back, r.src)?
-    r.back = .Some(back)
-    if cell.is_none() || cell == r.start {
-        r.done = true
-        return .None
-    }
-    r.end = cell
-    range_entry(mut r, cell ?? (NO_REF, 0))?
-}
-
-/// The entry in `cell`, whose leaf has just been walked through. A key whose node shares a prefix is
-/// put together in the range's buffer, where the prefix stays for the next one; any other is a slice
-/// of its page.
-@inline
-priv fn range_entry(mut r: Range, cell: (u64, u64)) -> Option<Entry> from { r } fails { Error } {
-    let (leaf, i) = cell
-    let shared = node_prefix_len(r.src.again(leaf))
-    if shared > 0 {
-        let key = std.mem.take(mut r.key)
-        if r.key_leaf != leaf {
-            key.clear()
-            key.push_bytes(node_prefix(r.src.again(leaf)))
-        }
-        key.truncate(shared)
-        key.push_bytes(node_suffix(r.src.again(leaf), i))
-        r.key = key
-        r.key_leaf = leaf
-    }
-    let p = r.src.again(leaf)
-    let key = if shared > 0 { r.key.view_of() } else { node_suffix(p, i) }
-    .Some(Entry { key, value: leaf_value(r.src, p, i)? })
+    let .Some(cell) = steps_next_back(mut r.steps, r.src)? else { return .None }
+    steps_key(mut r.steps, r.src, cell)
+    .Some(steps_entry(r.steps, r.src, cell)?)
 }
