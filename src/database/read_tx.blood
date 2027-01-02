@@ -3,7 +3,14 @@ namespace bloodykv
 
 /// A table as one transaction knows it. Using it with any other transaction fails `StaleTable`.
 @derive(Copy, Eq, Show)
-pub struct Table { priv tx: u64, priv index: u64 }
+pub struct Table {
+    priv tx: u64
+    /// Which of its open tables it is, in a write transaction. That one keeps the tree, which changes.
+    priv index: u64
+    /// Where the table is, in a read transaction. Nothing moves there, so the handle is all it takes,
+    /// and tables can be opened while a range is in use.
+    priv tree: Tree
+}
 
 /// A read transaction: an unchanging view of the database as of its newest commit when the
 /// transaction began. Keys and values it returns are slices of the file's own pages, valid until
@@ -16,7 +23,6 @@ pub linear struct ReadTx {
     priv pages: Pages
     priv live: Snapshot
     priv id: u64
-    priv tables: Vec<Tree>
 }
 
 impl PageSource for ReadTx {
@@ -45,11 +51,11 @@ pub fn ReadTx.close(move tx: ReadTx) needs { std.sys.Fs } {
 /// The number of the commit this transaction reads. Every commit has a higher one than the last.
 pub fn ReadTx.version(tx: ReadTx) -> u64 { tx.live.txn }
 
-/// The table called `name`, or `TableNotFound`.
-pub fn ReadTx.open_table(mut tx: ReadTx, name: str) -> Table fails { Error } {
+/// The table called `name`, or `TableNotFound`. Ranges and values of this transaction can be in use
+/// meanwhile.
+pub fn ReadTx.open_table(tx: ReadTx, name: str) -> Table fails { Error } {
     let .Some(tree) = catalog_find(tx, tx.live.catalog, name)? else { fail Error.TableNotFound }
-    tx.tables.push(tree)
-    Table { tx: tx.id, index: tx.tables.len() - 1 }
+    Table { tx: tx.id, index: 0, tree }
 }
 
 /// Whether there is a table called `name`.
@@ -63,7 +69,7 @@ pub fn ReadTx.table_names(tx: ReadTx) -> Vec<str> fails { Error } { catalog_name
 @inline
 priv fn read_tree(tx: ReadTx, table: Table) -> Tree fails { Error } {
     if table.tx != tx.id { fail Error.StaleTable }
-    tx.tables[table.index]
+    table.tree
 }
 
 /// The value of `key`, or `.None`.

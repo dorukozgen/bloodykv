@@ -202,6 +202,34 @@ priv fn t_no_writer(move r: Result<WriteTx, Error>) -> Option<Error> needs { std
     }
 }
 
+test "tables can be opened while a range is in use" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/o.bkv")?
+        defer { let _ = try Database.close(move db) }
+        db.write { mut tx =>
+            let links = tx.create_table("links")?
+            for i in 0u64..40 {
+                let name = "table ${i % 4}"
+                let _ = tx.insert(links, "link-${10 + i}", name)?
+                let t = tx.ensure_table(name)?
+                let _ = tx.insert(t, "link-${10 + i}", "$i")?
+            }
+        }?
+        db.read { mut tx =>
+            let links = tx.open_table("links")?
+            let all = tx.iter(links)?
+            let n: u64 = 0
+            while all.next()? is .Some(e) {
+                let t = tx.open_table(std.text.from_utf8_lossy(e.value))?
+                let .Some(v) = tx.get(t, e.key)? else { std.test.fail_msg("link $n leads nowhere"); return }
+                assert v.eq("$n") && tx.len(t)? == 10
+                n += 1
+            }
+            assert n == 40 && tx.len(links)? == 40 && (try tx.open_table("table 4")).err() == .Some(Error.TableNotFound)
+        }?
+    }
+}
+
 test "mistakes are told apart and change nothing" {
     provide { std.sys.MemFs } {
         assert t_refused(try Database.open_with("/none.bkv", Options { create: false })) == .Some(Error.NotFound)

@@ -218,10 +218,11 @@ pub fn ReadTx.version(tx: ReadTx) -> u64
 
 #### ReadTx.open_table
 
-The table called `name`, or `TableNotFound`.
+The table called `name`, or `TableNotFound`. Ranges and values of this transaction can be in use
+meanwhile.
 
 ```blood
-pub fn ReadTx.open_table(mut tx: ReadTx, name: str) -> Table fails { Error }
+pub fn ReadTx.open_table(tx: ReadTx, name: str) -> Table fails { Error }
 ```
 
 #### ReadTx.has_table

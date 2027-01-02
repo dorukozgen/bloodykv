@@ -60,7 +60,7 @@ pub fn Database.begin_read(db: Database) -> ReadTx needs { std.sys.Fs } fails { 
     }
     let (pages, live, id) = move begun
     match move pages {
-        .Ok(p) => ReadTx { inner: db.inner.share(), pages: p, live, id, tables: [] }
+        .Ok(p) => ReadTx { inner: db.inner.share(), pages: p, live, id }
         .Err(e) => fail e
     }
 }
