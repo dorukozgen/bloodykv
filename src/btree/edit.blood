@@ -353,8 +353,8 @@ priv fn tree_clear(mut w: Work, mut t: Tree) fails { Error } {
     if old.root != NO_REF { tree_clear_node(mut w, old.root, .None, old.longs > 0)? }
 }
 
-/// A leaf is only read when it may hold long values: otherwise its parent already says all there
-/// is to know about it.
+/// Every page is read, because only the page itself says whether it is a leaf. Nothing in a leaf is
+/// looked at unless the tree has long values.
 priv fn tree_clear_node(mut w: Work, r: u64, above: Option<u8>, longs: bool) fails { Error } {
     let p = w.node(r)?
     check_level(p, r, above)?
