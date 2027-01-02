@@ -117,7 +117,11 @@ priv fn tx_store(mut tx: WriteTx, how: Durability) -> bool needs { std.sys.Fs } 
         tx_make_durable(mut tx, record)?
         tx.unclear = false
     }
-    if (try space_apply(mut tx.work.space, move plan, next.txn, tx.work.durable)) is .Err(error) { fail NotStored { error, poison: true } }
+    if (try space_apply(mut tx.work.space, move plan, next.txn, tx.work.durable)) is .Err(error) {
+        // The allocator has lost count, so nobody may write with it any more. But if the record is on the
+        // disk, so is the commit, and whoever opens the file again will find it.
+        fail NotStored { error: if how is .Deferred { error } else { Error.CommitUnknown }, poison: true }
+    }
     tx.live = next
     tx_publish(tx)
     true

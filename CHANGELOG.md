@@ -7,8 +7,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `ReadTx.open_table` only reads the transaction, so tables can be opened while a range or a value of it is in use.
 - The repository moved to [bloodydb/bloodykv](https://github.com/bloodydb/bloodykv). The former address leads there,
   for browsers as well as for packages that depend on `github:dorukozgen/bloodykv`.
+
+### Fixed
+
+- If the free space turns out to be inconsistent right after a commit has reached the disk, the answer is
+  `CommitUnknown`, and no longer `Corrupt`, which means that nothing was stored.
 
 ## 0.1.0 - 2027-01-02
 
